@@ -31,14 +31,14 @@ The agent fills the three kinds of argument from the work it just did: the commi
 
 The script writes that body to `/tmp/pr-body-<branch>.md` (outside the repo) and prints, with the real package name, version, current branch, base branch and title filled in, the command-only runbook the team chose: (1) commit and push the branch, (2) `gh pr create --body-file` then **Rebase and merge** on GitHub, (3) back to the base branch and `git pull --ff-only`, (4) tag and push the tag, (5) `npm whoami`, `npm publish --dry-run`, `npm publish`, (6) verify on the registry. It only reads git and `package.json`; it never commits, pushes or publishes.
 
-Notes: the base branch is read from `origin/HEAD` (this repo uses `master`). Tag **after** the rebase-merge and pull: rebase rewrites commit hashes, so a tag made on the feature branch would point at a commit that no longer exists on `master`. The version bump rides in the same commit as the feature (no separate bump commit).
+Notes: the base branch is read from `origin/HEAD` (this repo uses `main`). Tag **after** the rebase-merge and pull: rebase rewrites commit hashes, so a tag made on the feature branch would point at a commit that no longer exists on `main`. The version bump rides in the same commit as the feature (no separate bump commit).
 
 The sections below are the detailed manual checklist behind that runbook.
 
 ## When to use
 
 Run this skill when you're ready to ship a new version. It walks through:
-1. Pre-flight checks (on `master`, npm logged in).
+1. Pre-flight checks (on `main`, npm logged in).
 2. Bump `package.json` (the `bump-version` skill edits the file; you commit).
 3. Tag the commit (the `bump-version` skill's `--tag` flag).
 4. Push the commit + tag to GitHub.
@@ -52,9 +52,9 @@ Run this skill when you're ready to ship a new version. It walks through:
 # Confirm the state matches your expectation.
 git status --short
 
-# Confirm we are on master (or whatever the canonical branch is).
+# Confirm we are on main (or whatever the canonical branch is).
 git branch --show-current
-# Expected: master
+# Expected: main
 
 # Confirm npm is logged in. If `npm whoami` errors, run `npm login`.
 npm whoami
@@ -115,11 +115,11 @@ This creates an annotated git tag `v<version>` at the current HEAD (where `<vers
 ## Push the commit and the tag
 
 ```bash
-git push origin master
+git push origin main
 git push --tags
 ```
 
-Or `git push origin master v0.9.1` to push only one specific tag. Pushing the tag is what makes GitHub Releases, Surfaces, and any third-party tooling see the new version.
+Or `git push origin main v0.9.1` to push only one specific tag. Pushing the tag is what makes GitHub Releases, Surfaces, and any third-party tooling see the new version.
 
 ## Publish to npm
 
