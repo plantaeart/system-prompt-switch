@@ -12,8 +12,8 @@
       # CI uses this shell, and .agents/skills/host-version/scripts/check-host-versions.sh
       # greps these exact `name@version` strings.
       hostCLIs = [
-        "@earendil-works/pi-coding-agent@1.6.1"
-        "@oh-my-pi/pi-coding-agent@19.2.1"
+        "@earendil-works/pi-coding-agent@1.8.0"
+        "@oh-my-pi/pi-coding-agent@19.4.3"
       ];
 
       # shortcut: nixpkgs lags bun releases, so override to the version CI pinned.
