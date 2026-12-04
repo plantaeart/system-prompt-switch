@@ -10,7 +10,7 @@ PKG=$(sed -n 's/.*"name": *"\([^"]*\)".*/\1/p' package.json | head -1)
 VER=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' package.json | head -1)
 BRANCH=$(git branch --show-current)
 BASE=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||' || true)
-BASE=${BASE:-master}
+BASE=${BASE:-main}
 MSG=${1:-"chore: release v$VER"}
 WHY=${2:-"(say in one or two sentences what feature this adds or which bug it fixes)"}
 shift $(( $# > 2 ? 2 : $# ))

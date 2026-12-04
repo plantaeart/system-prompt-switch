@@ -23,7 +23,7 @@
     "extensions": [
       "./extensions/pi.ts"
     ],
-    "image": "https://raw.githubusercontent.com/plantaeart/system-prompt-switch/master/assets/logo/cover.png"
+    "image": "https://raw.githubusercontent.com/plantaeart/system-prompt-switch/main/assets/logo/cover.png"
   },
   "scripts": {
     "test": "bun run test:pi && bun run test:omp",

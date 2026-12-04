@@ -21,7 +21,7 @@ bumped=0
 [ -n "$before" ] && [ "$before" != "$now" ] && bumped=1
 branch=$(git branch --show-current)
 base=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | cut -d/ -f2- || true)
-base=${base:-master}
+base=${base:-main}
 
 # This repo's history writes the version at the end of the message: "feat: <summary> (vX.Y.Z)".
 warn_release() {

@@ -10,7 +10,7 @@ PLAN=0; [ "${1:-}" = "--plan" ] && { PLAN=1; shift; }
 BRANCH=$1; TITLE=$2; WHY=$3; shift 3
 
 git fetch -q origin
-BASE=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||' || true); BASE=${BASE:-master}
+BASE=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||' || true); BASE=${BASE:-main}
 [ -n "$(git status --porcelain)" ] || { echo "no changes to commit" >&2; exit 1; }
 git rev-parse --verify -q "refs/heads/$BRANCH" >/dev/null && { echo "branch $BRANCH already exists" >&2; exit 1; }
 BODY=/tmp/pr-body-${BRANCH//\//-}.md
