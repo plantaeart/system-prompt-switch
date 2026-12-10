@@ -14,6 +14,7 @@ import { DefaultPromptAdapter } from "./adapters/default-prompt.adapter";
 import { type EditorComponentFactory, PiUIAdapter } from "./adapters/pi-ui.adapter";
 import { SessionStateAdapter } from "./adapters/session-state.adapter";
 import { resolveHostPaths } from "./core/paths";
+import { formatOriginLabel } from "./core/prompt-scope-label";
 import { PromptService, formatScope, resolveScope } from "./core/prompt-service";
 import { logger } from "./core/logger";
 import type { ActivePromptRef } from "./core/types/active-prompt-ref.type";
@@ -96,6 +97,7 @@ export function systemPromptSwitchExtension(pi: ExtensionAPI, editorComponent: E
 		uiAdapter.setHost(ctx);
 		storage.setCwd(ctx.cwd);
 		defaultAdapter.setCwd(ctx.cwd);
+		sessionState.setCwd(ctx.cwd);
 		sessionState.setEntryProvider(ctx.sessionManager);
 		// ponytail: never invent an id. Collapsing an empty session id onto a shared
 		// "default" key made one session's decision leak into the next. An empty id
@@ -197,13 +199,16 @@ export function systemPromptSwitchExtension(pi: ExtensionAPI, editorComponent: E
 
 			let activeSize = 0;
 			for (const p of activeList) {
-				const content = await storage.read(p.name, p.scope);
+				const content = await storage.read(p.name, p.scope, p.sourceDir);
 				activeSize += content?.length ?? 0;
 			}
 
+			const localDir = storage.getLocalDirectory();
 			const promptFileLabel =
 				activeList.length > 0
-					? activeList.map((p) => `[${formatScope(p.scope)}] ${p.name}`).join(" + ")
+					? activeList
+							.map((p) => `[${formatOriginLabel(p.scope, p.sourceDir, localDir)}] ${p.name}`)
+							.join(" + ")
 					: "(None / Default)";
 			const lines = [
 				"--- System Prompt Switch ---",
@@ -215,8 +220,8 @@ export function systemPromptSwitchExtension(pi: ExtensionAPI, editorComponent: E
 				`Prompt Size:      ${activeSize} chars`,
 				`OMP Directory:    ${storage.getGlobalDirectory(PromptScope.GlobalOmp)}`,
 				`PI Directory:     ${storage.getGlobalDirectory(PromptScope.GlobalPi)}`,
-				`Local Directory:  ${storage.getLocalDirectory()}`,
-				`Available:        ${files.length > 0 ? files.map((f) => `[${formatScope(f.scope)}] ${f.name}`).join(", ") : "(none)"}`,
+				`Local Directory:  ${localDir}`,
+				`Available:        ${files.length > 0 ? files.map((f) => `[${f.originLabel ?? formatScope(f.scope)}] ${f.name}`).join(", ") : "(none)"}`,
 			];
 
 			ctx.ui.notify(lines.join("\n"), "info");

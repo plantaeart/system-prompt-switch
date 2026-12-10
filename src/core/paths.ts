@@ -26,6 +26,45 @@ export function detectHost(
 	return HostPlatform.Pi;
 }
 
+/** Compare two filesystem paths for equality after resolving, case-insensitively on Windows. */
+export function sameFsPath(a: string, b: string): boolean {
+	const normA = path.resolve(a);
+	const normB = path.resolve(b);
+	return process.platform === "win32"
+		? normA.toLowerCase() === normB.toLowerCase()
+		: normA === normB;
+}
+
+/** Return the `.agents/system-prompts-switch` directory path for a given project root. */
+export function localPromptDirForProject(projectRoot: string): string {
+	return path.join(path.resolve(projectRoot), ".agents", "system-prompts-switch");
+}
+
+/**
+ * Resolve local prompt directories from `cwd` upward to the filesystem root
+ * (nearest first: `C` -> `B` -> `A` -> ...). When `SPS_LOCAL_PROMPT_DIR` is
+ * set, returns only that explicit override directory.
+ */
+export function resolveLocalPromptDirs(
+	cwd: string = process.cwd(),
+	env: Record<string, string | undefined> = process.env,
+): string[] {
+	const envLocalDir = env.SPS_LOCAL_PROMPT_DIR?.trim();
+	if (envLocalDir && envLocalDir.length > 0) {
+		return [envLocalDir];
+	}
+
+	const dirs: string[] = [];
+	let current = path.resolve(cwd);
+	while (true) {
+		dirs.push(path.join(current, ".agents", "system-prompts-switch"));
+		const parent = path.dirname(current);
+		if (parent === current) break;
+		current = parent;
+	}
+	return dirs;
+}
+
 export function resolveHostPaths(
 	cwd: string = process.cwd(),
 	env: Record<string, string | undefined> = process.env,

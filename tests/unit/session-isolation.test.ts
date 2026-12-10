@@ -7,6 +7,7 @@ import { TestPrompt } from "../fixtures/test-prompt.enum";
 import { registerTestPrompt } from "../helpers/test-prompt-registry";
 import { SessionStateAdapter } from "../../src/adapters/session-state.adapter";
 import { PromptService } from "../../src/core/prompt-service";
+import { PromptScope } from "../../src/core/types/prompt-scope.type";
 import type { UIPort } from "../../src/ports/ui.port";
 import { MemoryDefaultPrompt } from "../helpers/memory-default-prompt";
 
@@ -144,5 +145,51 @@ describe("Session Isolation", () => {
 			expect(restoredS2.file).toBe(TestPrompt.Spr2);
 			expect(restoredS2.mode).toBe("replace");
 		}
+	});
+
+	it("syncs renamed shared prompt references to another live session and overrides stale JSONL entries", async () => {
+		const dir1SessionState = new SessionStateAdapter(statePath);
+		dir1SessionState.setCwd("/workspace/dir1");
+		const dir2SessionState = new SessionStateAdapter(statePath);
+		dir2SessionState.setCwd("/workspace/dir2");
+
+		const initialConfig = {
+			file: TestPrompt.Spr1,
+			scope: PromptScope.GlobalPi,
+			activePrompts: [{ name: TestPrompt.Spr1, scope: PromptScope.GlobalPi }],
+			mode: "append" as const,
+			enabled: true,
+			decided: true,
+		};
+		await dir1SessionState.setSessionConfig("sess-dir1", initialConfig);
+		// Populate memoryCache in dir1 AND simulate stale JSONL entry on resume
+		dir1SessionState.setEntryProvider({
+			getEntries: () => [{ customType: "system-prompt-switch", data: { ...initialConfig } }],
+		});
+		await dir1SessionState.getSessionConfig("sess-dir1");
+
+		// Dir2 renames SPR1 -> SPR2
+		await dir2SessionState.syncPromptReferences(
+			{ name: TestPrompt.Spr1, scope: PromptScope.GlobalPi },
+			{ name: TestPrompt.Spr2, scope: PromptScope.GlobalPi },
+		);
+
+		// Live dir1 process sees the updated name on next read despite memoryCache + stale JSONL
+		const updatedLive = await dir1SessionState.getSessionConfig("sess-dir1");
+		expect(updatedLive?.file).toBe(TestPrompt.Spr2);
+		expect(updatedLive?.activePrompts).toEqual([
+			{ name: TestPrompt.Spr2, scope: PromptScope.GlobalPi },
+		]);
+
+		// A freshly resumed session in dir1 with stale JSONL also gets the synced config
+		const resumedDir1 = new SessionStateAdapter(statePath);
+		resumedDir1.setEntryProvider({
+			getEntries: () => [{ customType: "system-prompt-switch", data: { ...initialConfig } }],
+		});
+		const updatedResumed = await resumedDir1.getSessionConfig("sess-dir1");
+		expect(updatedResumed?.file).toBe(TestPrompt.Spr2);
+		expect(updatedResumed?.activePrompts).toEqual([
+			{ name: TestPrompt.Spr2, scope: PromptScope.GlobalPi },
+		]);
 	});
 });

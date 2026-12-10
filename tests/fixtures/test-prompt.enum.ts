@@ -27,6 +27,11 @@ export enum TestPrompt {
 	Symlinked = "symlinked.md",
 	/** Regression probe proving a scoped adapter never writes to the real home. */
 	LeakProbe = "leak-probe.md",
+	GrandparentPrompt = "grandparent-prompt.md",
+	ParentPrompt = "parent-prompt.md",
+	ChildPrompt = "child-prompt.md",
+	InheritedShared = "inherited-shared.md",
+	RenamedChild = "renamed-child.md",
 	// --- session-isolation.test.ts (real FsStorageAdapter on temp dirs) ---
 	Spr1 = "SPR1.md",
 	Spr2 = "SPR2.md",

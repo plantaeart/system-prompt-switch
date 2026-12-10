@@ -253,4 +253,100 @@ describe("FsStorageAdapter Multi-Scope", () => {
 			expect(await adapter.read("orig.md", PromptScope.Local)).toBe("keep me");
 		});
 	});
+
+	describe("ancestor directory inheritance (A -> B -> C)", () => {
+		let dirA: string;
+		let dirB: string;
+		let dirC: string;
+		let localA: string;
+		let localB: string;
+		let localC: string;
+		let ompDir: string;
+		let piDir: string;
+		let adapter: FsStorageAdapter;
+
+		beforeEach(() => {
+			dirA = path.join(tempDir, "A");
+			dirB = path.join(dirA, "B");
+			dirC = path.join(dirB, "C");
+			localA = path.join(dirA, ".agents", "system-prompts-switch");
+			localB = path.join(dirB, ".agents", "system-prompts-switch");
+			localC = path.join(dirC, ".agents", "system-prompts-switch");
+			ompDir = path.join(tempDir, "omp-prompts");
+			piDir = path.join(tempDir, "pi-prompts");
+
+			for (const d of [localA, localB, localC, ompDir, piDir]) {
+				fs.mkdirSync(d, { recursive: true });
+			}
+
+			fs.writeFileSync(path.join(localA, TestPrompt.GrandparentPrompt), "From A", "utf-8");
+			fs.writeFileSync(path.join(localA, TestPrompt.InheritedShared), "Shared in A", "utf-8");
+			fs.writeFileSync(path.join(localB, TestPrompt.ParentPrompt), "From B", "utf-8");
+			fs.writeFileSync(path.join(localB, TestPrompt.InheritedShared), "Shared in B", "utf-8");
+			fs.writeFileSync(path.join(localC, TestPrompt.ChildPrompt), "From C", "utf-8");
+			fs.writeFileSync(path.join(localC, TestPrompt.InheritedShared), "Shared in C", "utf-8");
+
+			for (const [d, n] of [
+				[localA, TestPrompt.GrandparentPrompt],
+				[localA, TestPrompt.InheritedShared],
+				[localB, TestPrompt.ParentPrompt],
+				[localB, TestPrompt.InheritedShared],
+				[localC, TestPrompt.ChildPrompt],
+				[localC, TestPrompt.InheritedShared],
+				[localC, TestPrompt.RenamedChild],
+				[localB, TestPrompt.RenamedChild],
+			] as const) {
+				registerTestPrompt(d, n);
+			}
+
+			adapter = new FsStorageAdapter({
+				ompGlobalDir: ompDir,
+				piGlobalDir: piDir,
+				cwd: dirC,
+				localDirs: [localC, localB, localA],
+			});
+		});
+
+		it("lists prompts from C, B, and A without shadowing same-named files", async () => {
+			const files = await adapter.list();
+			const shared = files.filter((f) => f.name === TestPrompt.InheritedShared);
+
+			expect(shared.length).toBe(3);
+			expect(shared.map((f) => f.originLabel)).toEqual([
+				"local",
+				"local:↑1 B",
+				"local:↑2 A",
+			]);
+			expect(shared.map((f) => f.inherited)).toEqual([false, true, true]);
+			expect(files.find((f) => f.name === TestPrompt.GrandparentPrompt)?.originLabel).toBe("local:↑2 A");
+			expect(files.find((f) => f.name === TestPrompt.ParentPrompt)?.originLabel).toBe("local:↑1 B");
+			expect(files.find((f) => f.name === TestPrompt.ChildPrompt)?.originLabel).toBe("local");
+		});
+
+		it("reads, writes, renames, and deletes prompts in a targeted ancestor sourceDir", async () => {
+			expect(await adapter.read(TestPrompt.InheritedShared, PromptScope.Local, localC)).toBe("Shared in C");
+			expect(await adapter.read(TestPrompt.InheritedShared, PromptScope.Local, localB)).toBe("Shared in B");
+			expect(await adapter.read(TestPrompt.InheritedShared, PromptScope.Local, localA)).toBe("Shared in A");
+
+			await adapter.write(TestPrompt.ParentPrompt, "Updated B", PromptScope.Local, localB);
+			expect(fs.readFileSync(path.join(localB, TestPrompt.ParentPrompt), "utf-8")).toBe("Updated B");
+			expect(fs.existsSync(path.join(localC, TestPrompt.ParentPrompt))).toBe(false);
+
+			expect(
+				await adapter.rename(TestPrompt.ParentPrompt, TestPrompt.RenamedChild, PromptScope.Local, localB),
+			).toBe(true);
+			expect(fs.existsSync(path.join(localB, TestPrompt.RenamedChild))).toBe(true);
+			expect(fs.existsSync(path.join(localB, TestPrompt.ParentPrompt))).toBe(false);
+
+			expect(
+				await adapter.delete(TestPrompt.RenamedChild, PromptScope.Local, localB),
+			).toBe(true);
+			expect(fs.existsSync(path.join(localB, TestPrompt.RenamedChild))).toBe(false);
+		});
+
+		it("exposes existing local and ancestor directories in nearest-first order", () => {
+			expect(adapter.getLocalDirectory()).toBe(localC);
+			expect(adapter.getLocalDirectories()).toEqual([localC, localB, localA]);
+		});
+	});
 });

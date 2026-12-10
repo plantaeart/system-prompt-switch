@@ -40,9 +40,9 @@ export function buildSystemPrompt(input: BuildPromptInput): string {
 		for (const chunk of input.customPrompts) {
 			const trimmed = chunk.content.trim();
 			if (trimmed.length > 0) {
-				const header = chunk.name
-					? `### [${formatScope(chunk.scope ?? PromptScope.GlobalOmp)}] ${chunk.name}\n\n`
-					: "";
+				const label =
+					chunk.originLabel ?? formatScope(chunk.scope ?? PromptScope.GlobalOmp);
+				const header = chunk.name ? `### [${label}] ${chunk.name}\n\n` : "";
 				chunks.push(`${header}${trimmed}`);
 			}
 		}

@@ -13,4 +13,8 @@ export interface SessionPromptConfig {
 	// resume silent: inferring "already answered" from activePrompts.length
 	// cannot tell "chose None" apart from "never asked".
 	decided?: boolean;
+	/** Working directory recorded when the session config was persisted. */
+	cwd?: string;
+	/** Epoch ms of the last update, used to reconcile across processes and JSONL snapshots. */
+	updatedAt?: number;
 }
