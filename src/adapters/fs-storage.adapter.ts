@@ -1,7 +1,8 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { resolveHostPaths } from "../core/paths";
+import { resolveHostPaths, resolveLocalPromptDirs, sameFsPath } from "../core/paths";
+import { formatLocalOrigin } from "../core/prompt-scope-label";
 import { HostPlatform } from "../core/types/host-platform.type";
 import type { PromptFileInfo } from "../core/types/prompt-file-info.type";
 import { globalScopeFor, PromptScope } from "../core/types/prompt-scope.type";
@@ -12,6 +13,7 @@ export interface FsStorageOptions {
 	ompGlobalDir?: string;
 	piGlobalDir?: string;
 	localDir?: string;
+	localDirs?: string[];
 	cwd?: string;
 }
 
@@ -20,11 +22,19 @@ export class FsStorageAdapter implements StoragePort {
 	private piGlobalDir: string;
 	private detectedHost: HostPlatform;
 	private localDir: string;
+	private localDirs: string[];
 
 	constructor(options?: FsStorageOptions) {
 		const resolved = resolveHostPaths(options?.cwd);
 		this.detectedHost = resolved.host;
-		this.localDir = options?.localDir ?? resolved.localPromptDir;
+		if (options?.localDirs && options.localDirs.length > 0) {
+			this.localDirs = [...options.localDirs];
+		} else if (options?.localDir !== undefined && options?.cwd === undefined) {
+			this.localDirs = [options.localDir];
+		} else {
+			this.localDirs = resolveLocalPromptDirs(options?.cwd);
+		}
+		this.localDir = this.localDirs[0];
 
 		// ponytail: a caller that scopes any directory must never leave the other
 		// host resolving to the real ~/.omp or ~/.pi prompt dir — that is how test
@@ -36,7 +46,8 @@ export class FsStorageAdapter implements StoragePort {
 			options?.ompGlobalDir !== undefined ||
 			options?.piGlobalDir !== undefined ||
 			options?.globalDir !== undefined ||
-			options?.localDir !== undefined;
+			options?.localDir !== undefined ||
+			options?.localDirs !== undefined;
 
 		// Legacy `globalDir` maps onto the detected host only, so the other host
 		// stays empty and list() cannot report the same file twice.
@@ -58,8 +69,8 @@ export class FsStorageAdapter implements StoragePort {
 	}
 
 	setCwd(cwd: string): void {
-		const resolved = resolveHostPaths(cwd);
-		this.localDir = resolved.localPromptDir;
+		this.localDirs = resolveLocalPromptDirs(cwd);
+		this.localDir = this.localDirs[0];
 	}
 
 	getGlobalDirectory(scope?: PromptScope): string {
@@ -72,6 +83,40 @@ export class FsStorageAdapter implements StoragePort {
 
 	getLocalDirectory(): string {
 		return this.localDir;
+	}
+
+	getLocalDirectories(): string[] {
+		const seen = new Set<string>();
+		const result: string[] = [];
+		for (let i = 0; i < this.localDirs.length; i++) {
+			const dir = this.localDirs[i];
+			if (i > 0 && !this.isExistingDirectory(dir)) continue;
+			const key = this.realPathKey(dir);
+			if (seen.has(key)) continue;
+			seen.add(key);
+			result.push(dir);
+		}
+		return result;
+	}
+
+	private isExistingDirectory(dirPath: string): boolean {
+		try {
+			return fs.existsSync(dirPath) && fs.statSync(dirPath).isDirectory();
+		} catch {
+			return false;
+		}
+	}
+
+	private realPathKey(dirPath: string): string {
+		try {
+			const resolved = fs.existsSync(dirPath)
+				? fs.realpathSync(dirPath)
+				: path.resolve(dirPath);
+			return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+		} catch {
+			const resolved = path.resolve(dirPath);
+			return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+		}
 	}
 
 	private ensureDir(dirPath: string): void {
@@ -116,7 +161,11 @@ export class FsStorageAdapter implements StoragePort {
 		}
 	}
 
-	private readDirFiles(dirPath: string, scope: PromptScope): PromptFileInfo[] {
+	private readDirFiles(
+		dirPath: string,
+		scope: PromptScope,
+		extra?: { sourceDir?: string; inherited?: boolean; originLabel?: string },
+	): PromptFileInfo[] {
 		if (!fs.existsSync(dirPath)) return [];
 		try {
 			const entries = fs.readdirSync(dirPath, { withFileTypes: true });
@@ -134,6 +183,7 @@ export class FsStorageAdapter implements StoragePort {
 							scope,
 							sizeChars: stat.size,
 							modifiedAt: stat.mtimeMs,
+							...(extra),
 						});
 					} catch {
 						// ignore unreadable file
@@ -150,26 +200,65 @@ export class FsStorageAdapter implements StoragePort {
 	async list(): Promise<PromptFileInfo[]> {
 		this.migrateLegacyPromptsIfNeeded();
 
+		const seenLocalDirs = new Set<string>();
+		if (this.isExistingDirectory(this.ompGlobalDir)) {
+			seenLocalDirs.add(this.realPathKey(this.ompGlobalDir));
+		}
+		if (this.isExistingDirectory(this.piGlobalDir)) {
+			seenLocalDirs.add(this.realPathKey(this.piGlobalDir));
+		}
+
+		const localFiles: PromptFileInfo[] = [];
+		for (const dir of this.localDirs) {
+			if (!this.isExistingDirectory(dir)) continue;
+			const key = this.realPathKey(dir);
+			if (seenLocalDirs.has(key)) continue;
+			seenLocalDirs.add(key);
+
+			const inherited = !sameFsPath(dir, this.localDir);
+			const originLabel = formatLocalOrigin(dir, this.localDir);
+			localFiles.push(
+				...this.readDirFiles(dir, PromptScope.Local, {
+					sourceDir: dir,
+					inherited,
+					originLabel,
+				}),
+			);
+		}
+
 		return [
-			...this.readDirFiles(this.localDir, PromptScope.Local),
-			...this.readDirFiles(this.ompGlobalDir, PromptScope.GlobalOmp),
-			...this.readDirFiles(this.piGlobalDir, PromptScope.GlobalPi),
+			...localFiles,
+			...this.readDirFiles(this.ompGlobalDir, PromptScope.GlobalOmp, {
+				originLabel: "omp",
+			}),
+			...this.readDirFiles(this.piGlobalDir, PromptScope.GlobalPi, {
+				originLabel: "pi",
+			}),
 		];
 	}
 
-	async read(name: string, scope?: PromptScope): Promise<string | null> {
+	async read(name: string, scope?: PromptScope, sourceDir?: string): Promise<string | null> {
 		const cleanName = path.basename(name);
 
+		if (sourceDir && (scope === PromptScope.Local || scope === undefined)) {
+			return this.readFileFrom(path.join(sourceDir, cleanName));
+		}
 		if (scope === PromptScope.Local) {
-			return this.readFileFrom(path.join(this.localDir, cleanName));
+			for (const dir of this.localDirs) {
+				const content = this.readFileFrom(path.join(dir, cleanName));
+				if (content !== null) return content;
+			}
+			return null;
 		}
 		if (scope === PromptScope.GlobalOmp || scope === PromptScope.GlobalPi) {
 			return this.readFileFrom(path.join(this.getGlobalDirectory(scope), cleanName));
 		}
 
-		// No scope: local first, then the detected host, then the other host.
-		const localContent = this.readFileFrom(path.join(this.localDir, cleanName));
-		if (localContent !== null) return localContent;
+		// No scope: local (nearest-first), then the detected host, then the other host.
+		for (const dir of this.localDirs) {
+			const localContent = this.readFileFrom(path.join(dir, cleanName));
+			if (localContent !== null) return localContent;
+		}
 
 		return this.readFileFrom(
 			path.join(this.getGlobalDirectory(), cleanName),
@@ -185,13 +274,20 @@ export class FsStorageAdapter implements StoragePort {
 		}
 	}
 
+	private resolveTargetDir(scope: PromptScope, sourceDir?: string): string {
+		if (scope === PromptScope.Local) {
+			return sourceDir ?? this.localDir;
+		}
+		return this.getGlobalDirectory(scope);
+	}
+
 	async write(
 		name: string,
 		content: string,
 		scope: PromptScope = PromptScope.GlobalOmp,
+		sourceDir?: string,
 	): Promise<void> {
-		const targetDir =
-			scope === PromptScope.Local ? this.localDir : this.getGlobalDirectory(scope);
+		const targetDir = this.resolveTargetDir(scope, sourceDir);
 		this.ensureDir(targetDir);
 		const fullPath = path.join(targetDir, path.basename(name));
 		fs.writeFileSync(fullPath, content, "utf-8");
@@ -201,11 +297,11 @@ export class FsStorageAdapter implements StoragePort {
 		oldName: string,
 		newName: string,
 		scope: PromptScope = PromptScope.GlobalOmp,
+		sourceDir?: string,
 	): Promise<boolean> {
 		const cleanOld = path.basename(oldName);
 		const cleanNew = path.basename(newName);
-		const targetDir =
-			scope === PromptScope.Local ? this.localDir : this.getGlobalDirectory(scope);
+		const targetDir = this.resolveTargetDir(scope, sourceDir);
 		const oldPath = path.join(targetDir, cleanOld);
 		const newPath = path.join(targetDir, cleanNew);
 		try {
@@ -224,11 +320,11 @@ export class FsStorageAdapter implements StoragePort {
 		}
 	}
 
-	async delete(name: string, scope?: PromptScope): Promise<boolean> {
+	async delete(name: string, scope?: PromptScope, sourceDir?: string): Promise<boolean> {
 		const cleanName = path.basename(name);
 
 		if (scope === PromptScope.Local) {
-			return this.unlinkFile(path.join(this.localDir, cleanName));
+			return this.unlinkFile(path.join(sourceDir ?? this.localDir, cleanName));
 		}
 		if (scope === PromptScope.GlobalOmp || scope === PromptScope.GlobalPi) {
 			return this.unlinkFile(path.join(this.getGlobalDirectory(scope), cleanName));

@@ -1,7 +1,9 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { resolveHostPaths } from "../core/paths";
-import type { ActivePromptRef } from "../core/types/active-prompt-ref.type";
+import { writeFileAtomic } from "../core/write-file-atomic";
+import { replacePromptRefInList } from "../core/prompt-scope-label";
+import type { ActivePromptRef, PromptRefTarget } from "../core/types/active-prompt-ref.type";
 import type { DefaultPromptPort } from "../ports/default-prompt.port";
 
 type DefaultsFile = Record<string, ActivePromptRef[] | ActivePromptRef | null>;
@@ -44,13 +46,43 @@ export class DefaultPromptAdapter implements DefaultPromptPort {
 			} else {
 				all[this.key] = Array.isArray(refs) ? refs : [refs];
 			}
-			fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
-			// Temp file + rename: a crash mid-write never leaves a half-written file.
-			const tmp = `${this.filePath}.${process.pid}.tmp`;
-			fs.writeFileSync(tmp, JSON.stringify(all, null, 2), "utf-8");
-			fs.renameSync(tmp, this.filePath);
+			writeFileAtomic(this.filePath, JSON.stringify(all, null, 2));
 		} catch {
 			// best effort persistence, same as session state
+		}
+	}
+
+	async syncPromptReferences(
+		from: PromptRefTarget,
+		to: PromptRefTarget | null,
+	): Promise<void> {
+		try {
+			const all = this.readAll();
+			let anyChanged = false;
+
+			for (const [projectKey, rawVal] of Object.entries(all)) {
+				if (!rawVal) continue;
+				const current = Array.isArray(rawVal) ? rawVal : [rawVal];
+				const { refs, changed } = replacePromptRefInList(
+					current,
+					from,
+					to,
+					projectKey,
+				);
+				if (!changed) continue;
+				anyChanged = true;
+				if (refs.length === 0) {
+					delete all[projectKey];
+				} else {
+					all[projectKey] = refs;
+				}
+			}
+
+			if (anyChanged) {
+				writeFileAtomic(this.filePath, JSON.stringify(all, null, 2));
+			}
+		} catch {
+			// best effort persistence, same as set
 		}
 	}
 }

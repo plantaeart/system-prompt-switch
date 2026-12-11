@@ -1,8 +1,10 @@
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, expect, it } from "bun:test";
-import { detectHost, resolveHostPaths } from "../../src/core/paths";
+import { detectHost, resolveHostPaths, resolveLocalPromptDirs, sameFsPath } from "../../src/core/paths";
+import { formatLocalOrigin, parseScopedOptionLabel } from "../../src/core/prompt-scope-label";
 import { HostPlatform } from "../../src/core/types/host-platform.type";
+import { PromptScope } from "../../src/core/types/prompt-scope.type";
 
 describe("paths", () => {
 	it("detects omp host when OMPCODE=1", () => {
@@ -97,5 +99,57 @@ describe("paths", () => {
 
 	it("ignores a bogus SPS_HOST value", () => {
 		expect(detectHost({ SPS_HOST: "nonsense", OMPCODE: "1" }, [])).toBe(HostPlatform.Omp);
+	});
+
+	it("resolves local prompt directories from cwd up to filesystem root (C -> B -> A)", () => {
+		const root = path.parse(path.resolve("/")).root;
+		const cwd = path.join(root, "workspace-a", "group-b", "project-c");
+		const dirs = resolveLocalPromptDirs(cwd, {});
+
+		expect(dirs[0]).toBe(path.join(cwd, ".agents", "system-prompts-switch"));
+		expect(dirs[1]).toBe(
+			path.join(root, "workspace-a", "group-b", ".agents", "system-prompts-switch"),
+		);
+		expect(dirs[2]).toBe(path.join(root, "workspace-a", ".agents", "system-prompts-switch"));
+		expect(dirs[dirs.length - 1]).toBe(path.join(root, ".agents", "system-prompts-switch"));
+	});
+
+	it("returns only the override directory when SPS_LOCAL_PROMPT_DIR is set", () => {
+		const dirs = resolveLocalPromptDirs("/workspace-a/group-b/project-c", {
+			SPS_LOCAL_PROMPT_DIR: "/override/local",
+		});
+		expect(dirs).toEqual(["/override/local"]);
+	});
+
+	it("compares filesystem paths reliably across trailing slashes", () => {
+		const base = path.resolve("/workspace-a/group-b");
+		expect(sameFsPath(base, `${base}${path.sep}`)).toBe(true);
+		expect(sameFsPath(base, path.resolve("/workspace-a/other"))).toBe(false);
+	});
+
+	it("formats ancestor local origins as local:↑N <dirName> and parses them back", () => {
+		const root = path.parse(path.resolve("/")).root;
+		const localA = path.join(root, "A", ".agents", "system-prompts-switch");
+		const localB = path.join(root, "A", "B", ".agents", "system-prompts-switch");
+		const localC = path.join(root, "A", "B", "C", ".agents", "system-prompts-switch");
+		const localRoot = path.join(root, ".agents", "system-prompts-switch");
+
+		expect(formatLocalOrigin(localC, localC)).toBe("local");
+		expect(formatLocalOrigin(localB, localC)).toBe("local:↑1 B");
+		expect(formatLocalOrigin(localA, localC)).toBe("local:↑2 A");
+
+		const expectedRootName = root.replace(/[\\/]+$/, "") || "/";
+		expect(formatLocalOrigin(localRoot, localC)).toBe(`local:↑3 ${expectedRootName}`);
+
+		expect(parseScopedOptionLabel("[local:↑1 B] rules.md")).toEqual({
+			name: "rules.md",
+			scope: PromptScope.Local,
+			originLabel: "local:↑1 B",
+		});
+		expect(parseScopedOptionLabel("[local:↑2 A] rules.md")).toEqual({
+			name: "rules.md",
+			scope: PromptScope.Local,
+			originLabel: "local:↑2 A",
+		});
 	});
 });

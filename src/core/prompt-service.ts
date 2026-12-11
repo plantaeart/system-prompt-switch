@@ -2,10 +2,17 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { logger } from "./logger";
-import { detectHost } from "./paths";
+import { detectHost, sameFsPath } from "./paths";
 import { buildSystemPrompt } from "./prompt-builder";
-import { formatScope, resolveScope, SCOPE_BY_LABEL } from "./prompt-scope-label";
-import type { ActivePromptRef } from "./types/active-prompt-ref.type";
+import {
+	formatLocalOrigin,
+	formatOriginLabel,
+	formatScope,
+	parseScopedOptionLabel,
+	replacePromptRefInList,
+	resolveScope,
+} from "./prompt-scope-label";
+import type { ActivePromptRef, PromptRefTarget } from "./types/active-prompt-ref.type";
 import type { HostPlatform } from "./types/host-platform.type";
 import type {
 	BuildPromptInput,
@@ -77,14 +84,26 @@ function renderExtensionContext(
 	template: string,
 	activePrompts: ActivePromptRef[],
 	mode: MergeMode,
+	currentLocalDir: string,
 ): string {
 	const activeLine =
 		activePrompts.length > 0
-			? activePrompts.map((p) => `[${formatScope(p.scope)}] ${p.name}`).join(", ")
+			? activePrompts
+					.map(
+						(p) =>
+							`[${formatOriginLabel(p.scope, p.sourceDir, currentLocalDir)}] ${p.name}`,
+					)
+					.join(", ")
 			: "(none)";
 	return template
 		.replaceAll("{activePrompts}", activeLine)
 		.replaceAll("{mode}", mode);
+}
+
+interface MoveDestination {
+	label: string;
+	scope: PromptScope;
+	sourceDir?: string;
 }
 
 export interface ResolvedSessionPromptConfig extends SessionPromptConfig {
@@ -154,7 +173,7 @@ export class PromptService {
 		const label =
 			activeList.length > 0
 				? activeList
-						.map((p) => `[${formatScope(p.scope)}] ${p.name}`)
+						.map((p) => `[${this.formatRefLabel(p)}] ${p.name}`)
 						.join(" + ")
 				: "(none)";
 
@@ -163,7 +182,142 @@ export class PromptService {
 		]);
 	}
 
-	private parseOption(option: string): { name: string; scope?: PromptScope } {
+	private formatRefLabel(ref: {
+		scope: PromptScope;
+		sourceDir?: string;
+	}): string {
+		return formatOriginLabel(
+			ref.scope,
+			ref.sourceDir,
+			this.storage.getLocalDirectory(),
+		);
+	}
+
+	private formatFileLabel(file: PromptFileInfo): string {
+		return (
+			file.originLabel ??
+			formatOriginLabel(
+				file.scope,
+				file.sourceDir,
+				this.storage.getLocalDirectory(),
+			)
+		);
+	}
+
+	private targetDirFor(scope: PromptScope, sourceDir?: string): string {
+		if (scope === PromptScope.Local) {
+			return sourceDir ?? this.storage.getLocalDirectory();
+		}
+		return this.storage.getGlobalDirectory(scope);
+	}
+
+	private toActiveRef(file: PromptFileInfo): ActivePromptRef {
+		if (file.scope === PromptScope.Local && file.inherited && file.sourceDir) {
+			return {
+				name: file.name,
+				scope: file.scope,
+				sourceDir: file.sourceDir,
+			};
+		}
+		return { name: file.name, scope: file.scope };
+	}
+
+	private toPromptTarget(file: PromptFileInfo): PromptRefTarget {
+		if (file.scope === PromptScope.Local) {
+			return {
+				name: file.name,
+				scope: file.scope,
+				sourceDir: file.sourceDir ?? this.storage.getLocalDirectory(),
+			};
+		}
+		return { name: file.name, scope: file.scope };
+	}
+
+	private isRefMatchingFile(ref: ActivePromptRef, file: PromptFileInfo): boolean {
+		if (ref.name !== file.name || ref.scope !== file.scope) return false;
+		if (file.scope !== PromptScope.Local) return true;
+		if (ref.sourceDir && file.sourceDir) {
+			return sameFsPath(ref.sourceDir, file.sourceDir);
+		}
+		if (ref.sourceDir) {
+			return sameFsPath(ref.sourceDir, this.storage.getLocalDirectory());
+		}
+		return !file.inherited;
+	}
+
+	private findFileForOption(
+		option: string,
+		files: PromptFileInfo[],
+	): PromptFileInfo | undefined {
+		const parsed = this.parseOption(option);
+		if (parsed.originLabel) {
+			return files.find(
+				(f) =>
+					f.name === parsed.name &&
+					this.formatFileLabel(f) === parsed.originLabel,
+			);
+		}
+		if (parsed.scope) {
+			return files.find(
+				(f) => f.name === parsed.name && f.scope === parsed.scope,
+			);
+		}
+		return files.find((f) => f.name === parsed.name);
+	}
+
+	private async syncCrossDirectoryReferences(
+		from: PromptRefTarget,
+		to: PromptRefTarget | null,
+		sessionId?: string,
+	): Promise<void> {
+		const localDir = this.storage.getLocalDirectory();
+		if (typeof this.sessionState.syncPromptReferences === "function") {
+			await this.sessionState.syncPromptReferences(from, to);
+		} else if (sessionId) {
+			const config = await this.getCurrentConfig(sessionId);
+			const { refs, changed } = replacePromptRefInList(
+				config.activePrompts,
+				from,
+				to,
+				undefined,
+				localDir,
+			);
+			if (changed) {
+				config.activePrompts = refs;
+				config.file = refs[0]?.name ?? null;
+				config.scope = refs[0]?.scope;
+				await this.sessionState.setSessionConfig(sessionId, config);
+			}
+		}
+
+		if (typeof this.defaultPrompt.syncPromptReferences === "function") {
+			await this.defaultPrompt.syncPromptReferences(from, to);
+		} else {
+			const defaults = await this.defaultPrompt.get();
+			if (defaults && defaults.length > 0) {
+				const { refs, changed } = replacePromptRefInList(
+					defaults,
+					from,
+					to,
+					undefined,
+					localDir,
+				);
+				if (changed) {
+					await this.defaultPrompt.set(refs.length > 0 ? refs : undefined);
+				}
+			}
+		}
+
+		if (sessionId) {
+			await this.updateStatus(sessionId);
+		}
+	}
+
+	private parseOption(option: string): {
+		name: string;
+		scope?: PromptScope;
+		originLabel?: string;
+	} {
 		const clean = option.replace(/\s+✓$/, "").trim();
 		if (
 			clean === NONE_OPTION ||
@@ -174,22 +328,15 @@ export class PromptService {
 		) {
 			return { name: clean };
 		}
-		const match = clean.match(/^\[(local|omp|pi)\]\s+(.+)$/);
-		if (match) {
-			return {
-				name: match[2].trim(),
-				scope: SCOPE_BY_LABEL[match[1] as keyof typeof SCOPE_BY_LABEL],
-			};
-		}
-		return { name: clean };
+		return parseScopedOptionLabel(clean);
 	}
 
 	private pickPrompt(
 		config: ResolvedSessionPromptConfig,
 		files: PromptFileInfo[],
 	): Promise<string | undefined> {
-		const isPromptActive = (name: string, scope: PromptScope) =>
-			config.activePrompts.some((p) => p.name === name && p.scope === scope);
+		const isPromptActive = (file: PromptFileInfo) =>
+			config.activePrompts.some((p) => this.isRefMatchingFile(p, file));
 
 		const options: string[] = [
 			"(Done)",
@@ -201,8 +348,8 @@ export class PromptService {
 			CREATE_NEW_LOCAL_OPTION,
 		];
 		for (const file of files) {
-			const formatted = `[${formatScope(file.scope)}] ${file.name}`;
-			const isSelected = isPromptActive(file.name, file.scope);
+			const formatted = `[${this.formatFileLabel(file)}] ${file.name}`;
+			const isSelected = isPromptActive(file);
 			options.push(isSelected ? `${formatted}  ✓` : formatted);
 		}
 		return this.ui.select("Select System Prompt(s) (Session Scoped)", options);
@@ -211,12 +358,22 @@ export class PromptService {
 	/** Maps a `/sps-select` argument to the picker option it stands for; warns and returns undefined when none or several match. */
 	private resolveSelectArg(arg: string, files: PromptFileInfo[]): string | undefined {
 		if (arg.toLowerCase() === "none") return NONE_OPTION;
-		const { name, scope } = this.parseOption(arg);
-		const matches = files.filter((f) => f.name === name && (!scope || f.scope === scope));
-		if (matches.length === 1) return `[${formatScope(matches[0].scope)}] ${matches[0].name}`;
+		const { name, scope, originLabel } = this.parseOption(arg);
+		const matches = files.filter((f) => {
+			if (f.name !== name) return false;
+			if (originLabel) return this.formatFileLabel(f) === originLabel;
+			if (scope) return f.scope === scope;
+			return true;
+		});
+		if (matches.length === 1) {
+			return `[${this.formatFileLabel(matches[0])}] ${matches[0].name}`;
+		}
+		const availableLabels = Array.from(
+			new Set(matches.map((m) => this.formatFileLabel(m))),
+		).join("|");
 		this.ui.notify(
 			matches.length
-				? `"${name}" exists in several scopes; use [local|omp|pi] ${name}.`
+				? `"${name}" exists in several scopes; use [${availableLabels}] ${name}.`
 				: `No system prompt named "${arg}".`,
 			"warning",
 		);
@@ -229,20 +386,35 @@ export class PromptService {
 		files: PromptFileInfo[],
 	): ActivePromptRef[] | null | undefined {
 		if (arg.toLowerCase() === "none") return null;
-		// A `[scope]` token belongs to the name after it; names never contain whitespace.
-		const tokens = arg.split(/\s+/);
+		// Keep `[scope]` labels intact even when a label contains spaces (e.g. `[local:↑1 B]`).
+		const tokens: string[] = arg.match(/\[[^\]]*\]|\S+/g) ?? [];
 		const refs: ActivePromptRef[] = [];
 		for (let i = 0; i < tokens.length; i++) {
-			const scoped = /^\[(local|omp|pi)\]$/.test(tokens[i]) && i + 1 < tokens.length;
-			const choice = this.resolveSelectArg(scoped ? `${tokens[i]} ${tokens[++i]}` : tokens[i], files);
+			const scoped =
+				/^\[(local(?::[^\]]+)?|omp|pi)\]$/.test(tokens[i]) &&
+				i + 1 < tokens.length;
+			const choice = this.resolveSelectArg(
+				scoped ? `${tokens[i]} ${tokens[++i]}` : tokens[i],
+				files,
+			);
 			if (!choice) return undefined;
 			if (choice === NONE_OPTION) {
 				this.ui.notify('"none" cannot be combined with other names.', "warning");
 				return undefined;
 			}
-			const parsed = this.parseOption(choice);
-			const ref = { name: parsed.name, scope: resolveScope(parsed.scope, this.host) };
-			if (!refs.some((r) => r.name === ref.name && r.scope === ref.scope)) refs.push(ref);
+			const matched = this.findFileForOption(choice, files);
+			const ref: ActivePromptRef = matched
+				? this.toActiveRef(matched)
+				: (() => {
+						const parsed = this.parseOption(choice);
+						return {
+							name: parsed.name,
+							scope: resolveScope(parsed.scope, this.host),
+						};
+					})();
+			if (!refs.some((r) => this.sameActiveRef(r, ref))) {
+				refs.push(ref);
+			}
 		}
 		return refs;
 	}
@@ -252,15 +424,19 @@ export class PromptService {
 		prefix: string,
 	): Promise<Array<{ value: string; label: string; description: string }> | null> {
 		const files = await this.storage.list();
-		const typed = prefix.split(/\s+/);
-		const partial = typed.pop() ?? "";
+		const trailingSpace = /\s$/.test(prefix);
+		const typed: string[] = prefix.match(/\[[^\]]*\]|\S+/g) ?? [];
+		const partial = trailingSpace ? "" : (typed.pop() ?? "");
 		const head = typed.length > 0 ? `${typed.join(" ")} ` : "";
 		const items = files
 			.filter((f) => f.name.startsWith(partial) && !typed.includes(f.name))
 			.map((f) => {
-				const ambiguous = files.some((g) => g.name === f.name && g.scope !== f.scope);
-				const token = ambiguous ? `[${formatScope(f.scope)}] ${f.name}` : f.name;
-				return { value: `${head}${token}`, label: f.name, description: formatScope(f.scope) };
+				const label = this.formatFileLabel(f);
+				const ambiguous = files.some(
+					(g) => g.name === f.name && this.formatFileLabel(g) !== label,
+				);
+				const token = ambiguous ? `[${label}] ${f.name}` : f.name;
+				return { value: `${head}${token}`, label: f.name, description: label };
 			});
 		return items.length > 0 ? items : null;
 	}
@@ -269,8 +445,8 @@ export class PromptService {
 		files: PromptFileInfo[],
 		activePrompts: ActivePromptRef[] = [],
 	): MultiSelectItem[] {
-		const isPromptActive = (name: string, scope: PromptScope) =>
-			activePrompts.some((p) => !p.injected && p.name === name && p.scope === scope);
+		const isPromptActive = (file: PromptFileInfo) =>
+			activePrompts.some((p) => !p.injected && this.isRefMatchingFile(p, file));
 
 		const items: MultiSelectItem[] = [
 			{
@@ -288,14 +464,14 @@ export class PromptService {
 		];
 
 		for (const file of files) {
-			const label = `[${formatScope(file.scope)}] ${file.name}`;
+			const label = `[${this.formatFileLabel(file)}] ${file.name}`;
 			items.push({
 				id: label,
 				label,
-				selected: isPromptActive(file.name, file.scope),
+				selected: isPromptActive(file),
 				name: file.name,
 				scope: file.scope,
-				loadContent: () => this.storage.read(file.name, file.scope),
+				loadContent: () => this.storage.read(file.name, file.scope, file.sourceDir),
 			});
 		}
 
@@ -345,7 +521,9 @@ export class PromptService {
 	}
 
 	private announceSelection(refs: ActivePromptRef[]): void {
-		const label = refs.map((p) => `[${formatScope(p.scope)}] "${p.name}"`).join(" + ");
+		const label = refs
+			.map((p) => `[${this.formatRefLabel(p)}] "${p.name}"`)
+			.join(" + ");
 		this.ui.notify(
 			refs.length > 0
 				? `Active system prompt(s): ${label}. Takes effect on your next message.`
@@ -361,16 +539,29 @@ export class PromptService {
 		return refs[0]?.name ?? null;
 	}
 
-	private refsFromIds(ids: string[]): ActivePromptRef[] {
+	private refsFromIds(
+		ids: string[],
+		files: PromptFileInfo[] = [],
+	): ActivePromptRef[] {
 		return ids.map((id) => {
+			const matched = this.findFileForOption(id, files);
+			if (matched) return this.toActiveRef(matched);
 			const parsed = this.parseOption(id);
 			return { name: parsed.name, scope: resolveScope(parsed.scope, this.host) };
 		});
 	}
 
+	private sameActiveRef(a: ActivePromptRef, b: ActivePromptRef): boolean {
+		if (a.name !== b.name || a.scope !== b.scope) return false;
+		if (a.scope !== PromptScope.Local) return true;
+		const dirA = a.sourceDir ?? this.storage.getLocalDirectory();
+		const dirB = b.sourceDir ?? this.storage.getLocalDirectory();
+		return sameFsPath(dirA, dirB);
+	}
+
 	/**
 	 * `arg` selects without the picker: `none`, or one or more names, each `<name>` or
-	 * `[local|omp|pi] <name>` (the picker's own labels), so a client without a terminal can switch prompts.
+	 * `[local|local:↑1 B|omp|pi] <name>` (the picker's own labels), so a client without a terminal can switch prompts.
 	 */
 	async selectPrompt(sessionId: string, arg = ""): Promise<string | null | undefined> {
 		if (arg.trim()) {
@@ -390,7 +581,7 @@ export class PromptService {
 			);
 			if (result !== undefined) {
 				if (result.cancelled) return config.file;
-				const ticked = this.refsFromIds(result.selectedIds);
+				const ticked = this.refsFromIds(result.selectedIds, files);
 				if (result.action) {
 					return this.createNewPrompt(sessionId, CREATE_ACTION_SCOPE[result.action], ticked);
 				}
@@ -424,13 +615,19 @@ export class PromptService {
 			const parsed = this.parseOption(cleanChoice);
 			if (parsed.name === NONE_OPTION) return this.finishSelection(sessionId, []);
 
-			const scope = resolveScope(parsed.scope, this.host);
-			const isActive = (p: ActivePromptRef) => p.name === parsed.name && p.scope === scope;
+			const matched = this.findFileForOption(cleanChoice, files);
+			const targetRef: ActivePromptRef = matched
+				? this.toActiveRef(matched)
+				: {
+						name: parsed.name,
+						scope: resolveScope(parsed.scope, this.host),
+					};
+			const isActive = (p: ActivePromptRef) => this.sameActiveRef(p, targetRef);
 			await this.applySelection(
 				sessionId,
 				config.activePrompts.some(isActive)
 					? config.activePrompts.filter((p) => !isActive(p))
-					: [...config.activePrompts, { name: parsed.name, scope }],
+					: [...config.activePrompts, targetRef],
 			);
 			changed = true;
 		}
@@ -449,10 +646,10 @@ export class PromptService {
 			return;
 		}
 
-		const isPromptActive = (name: string, scope: PromptScope) =>
-			config.activePrompts.some((p) => p.name === name && p.scope === scope);
-		const isPrimary = (name: string, scope: PromptScope) =>
-			config.file === name && config.scope === scope;
+		const isPromptActive = (file: PromptFileInfo) =>
+			config.activePrompts.some((p) => this.isRefMatchingFile(p, file));
+		const isPrimary = (file: PromptFileInfo) =>
+			config.activePrompts.length > 0 && this.isRefMatchingFile(config.activePrompts[0], file);
 
 		const options: string[] = [
 			"(Clear all injected prompts / Reset to Default)",
@@ -461,12 +658,12 @@ export class PromptService {
 
 		for (const file of files) {
 			let tag = "";
-			if (isPrimary(file.name, file.scope)) {
+			if (isPrimary(file)) {
 				tag = " [SELECTED] ✓";
-			} else if (isPromptActive(file.name, file.scope)) {
+			} else if (isPromptActive(file)) {
 				tag = " [INJECTED] ✓";
 			}
-			options.push(`[${formatScope(file.scope)}] ${file.name}${tag}`);
+			options.push(`[${this.formatFileLabel(file)}] ${file.name}${tag}`);
 		}
 
 		const choice = await this.ui.select(
@@ -494,14 +691,18 @@ export class PromptService {
 			return;
 		}
 
-		const parsed = this.parseOption(
-			choice.replace(/\s+\[(INJECTED|SELECTED)\]\s+✓$/, ""),
-		);
-		const targetName = parsed.name;
-		const targetScope = resolveScope(parsed.scope, this.host);
+		const cleanChoice = choice.replace(/\s+\[(INJECTED|SELECTED)\]\s+✓$/, "");
+		const matched = this.findFileForOption(cleanChoice, files);
+		const parsed = this.parseOption(cleanChoice);
+		const targetName = matched?.name ?? parsed.name;
+		const targetScope = resolveScope(matched?.scope ?? parsed.scope, this.host);
+		const targetRef: ActivePromptRef = matched
+			? this.toActiveRef(matched)
+			: { name: targetName, scope: targetScope };
+		const targetLabel = this.formatRefLabel(targetRef);
 
-		const existingIndex = config.activePrompts.findIndex(
-			(p) => p.name === targetName && p.scope === targetScope,
+		const existingIndex = config.activePrompts.findIndex((p) =>
+			this.sameActiveRef(p, targetRef),
 		);
 
 		if (existingIndex >= 0) {
@@ -510,9 +711,9 @@ export class PromptService {
 			// stacking extras, /sps-select is for changing the primary. Toggling the
 			// primary here would silently flip the user's selection to a non-primary
 			// or to none, which surprised users.
-			if (config.file === targetName && config.scope === targetScope) {
+			if (existingIndex === 0) {
 				this.ui.notify(
-					`[${formatScope(targetScope)}] "${targetName}" is your active primary. Use /sps-select to change it.`,
+					`[${targetLabel}] "${targetName}" is your active primary. Use /sps-select to change it.`,
 					"info",
 				);
 				return;
@@ -525,14 +726,13 @@ export class PromptService {
 				targetScope,
 			});
 			this.ui.notify(
-				`Removed [${formatScope(targetScope)}] "${targetName}". Total active: ${config.activePrompts.length}. Takes effect on your next message.`,
+				`Removed [${targetLabel}] "${targetName}". Total active: ${config.activePrompts.length}. Takes effect on your next message.`,
 				"info",
 			);
 		} else {
 			// Toggle on
 			config.activePrompts.push({
-				name: targetName,
-				scope: targetScope,
+				...targetRef,
 				injected: true,
 			});
 			config.file = config.activePrompts[0].name;
@@ -546,7 +746,7 @@ export class PromptService {
 				total: config.activePrompts.length,
 			});
 			this.ui.notify(
-				`Injected [${targetScope}] "${targetName}". Total active: ${config.activePrompts.length}. Takes effect on your next message.`,
+				`Injected [${targetLabel}] "${targetName}". Total active: ${config.activePrompts.length}. Takes effect on your next message.`,
 				"info",
 			);
 		}
@@ -623,8 +823,13 @@ export class PromptService {
 				PromptScope.GlobalOmp;
 		}
 
-		// Collision check within target scope
-		const existing = await this.storage.read(cleanName, targetScope);
+		// Collision check within the exact target directory (so C can shadow B).
+		const targetDir = this.targetDirFor(targetScope);
+		const existing = await this.storage.read(
+			cleanName,
+			targetScope,
+			targetScope === PromptScope.Local ? targetDir : undefined,
+		);
 		if (existing !== null) {
 			this.ui.notify(
 				`Prompt "${cleanName}" already exists in ${formatScope(targetScope)} scope!`,
@@ -641,12 +846,13 @@ export class PromptService {
 			return null;
 		}
 
-		await this.storage.write(cleanName, updated, targetScope);
+		await this.storage.write(
+			cleanName,
+			updated,
+			targetScope,
+			targetScope === PromptScope.Local ? targetDir : undefined,
+		);
 
-		const targetDir =
-			targetScope === PromptScope.Local
-				? this.storage.getLocalDirectory()
-				: this.storage.getGlobalDirectory();
 		const fullPath = path.join(targetDir, cleanName);
 
 		logger.info("PROMPT_CREATE", `Created prompt ${cleanName}`, {
@@ -674,6 +880,7 @@ export class PromptService {
 		oldName: string,
 		scope: PromptScope,
 		sessionId?: string,
+		sourceDir?: string,
 	): Promise<string | null> {
 		const newCleanName = await this.promptForPromptName(
 			`Rename prompt "${oldName}":`,
@@ -689,74 +896,84 @@ export class PromptService {
 		}
 
 		const resolvedTargetScope = resolveScope(scope, this.host);
-		const existing = await this.storage.read(newCleanName, resolvedTargetScope);
+		const resolvedSourceDir =
+			resolvedTargetScope === PromptScope.Local
+				? (sourceDir ?? this.storage.getLocalDirectory())
+				: undefined;
+		const scopeLabel = this.formatRefLabel({
+			scope: resolvedTargetScope,
+			sourceDir: resolvedSourceDir,
+		});
+		const existing = await this.storage.read(
+			newCleanName,
+			resolvedTargetScope,
+			resolvedSourceDir,
+		);
 		// A case-only rename "finds" the old file on a case-insensitive filesystem; the adapter still refuses to overwrite a different one.
 		if (existing !== null && newCleanName.toLowerCase() !== oldName.toLowerCase()) {
 			this.ui.notify(
-				`Prompt "${newCleanName}" already exists in ${formatScope(resolvedTargetScope)} scope!`,
+				`Prompt "${newCleanName}" already exists in ${scopeLabel} scope!`,
 				"error",
 			);
 			return null;
 		}
 
 		if (typeof this.storage.rename === "function") {
-			const success = await this.storage.rename(oldName, newCleanName, resolvedTargetScope);
+			const success = await this.storage.rename(
+				oldName,
+				newCleanName,
+				resolvedTargetScope,
+				resolvedSourceDir,
+			);
 			if (!success) {
 				this.ui.notify(`Failed to rename "${oldName}".`, "error");
 				return null;
 			}
 		} else {
-			const content = await this.storage.read(oldName, resolvedTargetScope);
+			const content = await this.storage.read(
+				oldName,
+				resolvedTargetScope,
+				resolvedSourceDir,
+			);
 			if (content === null) {
 				this.ui.notify(`Could not read "${oldName}" to rename.`, "error");
 				return null;
 			}
-			await this.storage.write(newCleanName, content, resolvedTargetScope);
-			await this.storage.delete(oldName, resolvedTargetScope);
+			await this.storage.write(
+				newCleanName,
+				content,
+				resolvedTargetScope,
+				resolvedSourceDir,
+			);
+			await this.storage.delete(
+				oldName,
+				resolvedTargetScope,
+				resolvedSourceDir,
+			);
 		}
 
-		if (sessionId) {
-			const config = await this.getCurrentConfig(sessionId);
-			let configUpdated = false;
-			if (config.file === oldName && config.scope === resolvedTargetScope) {
-				config.file = newCleanName;
-				configUpdated = true;
-			}
-			for (const p of config.activePrompts) {
-				if (p.name === oldName && p.scope === resolvedTargetScope) {
-					p.name = newCleanName;
-					configUpdated = true;
-				}
-			}
-			if (configUpdated) {
-				await this.sessionState.setSessionConfig(sessionId, config);
-				await this.updateStatus(sessionId);
-			}
-
-			const defaults = await this.defaultPrompt.get();
-			if (defaults && defaults.length > 0) {
-				let defUpdated = false;
-				for (const d of defaults) {
-					if (d.name === oldName && d.scope === resolvedTargetScope) {
-						d.name = newCleanName;
-						defUpdated = true;
-					}
-				}
-				if (defUpdated) {
-					await this.defaultPrompt.set(defaults);
-				}
-			}
-		}
+		const fromTarget: PromptRefTarget = {
+			name: oldName,
+			scope: resolvedTargetScope,
+			...(resolvedSourceDir ? { sourceDir: resolvedSourceDir } : {}),
+		};
+		const toTarget: PromptRefTarget = {
+			name: newCleanName,
+			scope: resolvedTargetScope,
+			...(resolvedSourceDir ? { sourceDir: resolvedSourceDir } : {}),
+		};
+		await this.syncCrossDirectoryReferences(fromTarget, toTarget, sessionId);
 
 		logger.info("PROMPT_RENAME", `Renamed prompt "${oldName}" to "${newCleanName}"`, {
 			scope: resolvedTargetScope,
+			sourceDir: resolvedSourceDir,
 			oldName,
 			newName: newCleanName,
 			sessionId,
 		});
 
 		this.ui.notify(
-			`Renamed prompt [${formatScope(resolvedTargetScope)}] "${oldName}" to "${newCleanName}".`,
+			`Renamed prompt [${scopeLabel}] "${oldName}" to "${newCleanName}".`,
 			"info",
 		);
 
@@ -773,13 +990,16 @@ export class PromptService {
 
 		let targetFile: string | undefined;
 		let targetScope: PromptScope | undefined;
+		let targetSourceDir: string | undefined;
 
 		if (arg.trim()) {
 			const choice = this.resolveSelectArg(arg.trim(), files);
 			if (!choice || choice === NONE_OPTION) return false;
+			const matched = this.findFileForOption(choice, files);
 			const parsed = this.parseOption(choice);
-			targetFile = parsed.name;
-			targetScope = parsed.scope;
+			targetFile = matched?.name ?? parsed.name;
+			targetScope = matched?.scope ?? parsed.scope;
+			targetSourceDir = matched?.sourceDir;
 		} else {
 			let preferredSelection: string | undefined;
 
@@ -791,7 +1011,9 @@ export class PromptService {
 					return created !== null;
 				}
 
-				const options = currentFiles.map((f) => `[${formatScope(f.scope)}] ${f.name}`);
+				const options = currentFiles.map(
+					(f) => `[${this.formatFileLabel(f)}] ${f.name}`,
+				);
 				let initialIndex = 0;
 				if (preferredSelection) {
 					const idx = options.findIndex((opt) => opt === preferredSelection);
@@ -817,27 +1039,46 @@ export class PromptService {
 
 				if (!res || res.cancelled || !res.choice) return false;
 
+				const matched = this.findFileForOption(res.choice, currentFiles);
 				const parsed = this.parseOption(res.choice);
-				const selectedScope = resolveScope(parsed.scope, this.host);
+				const selectedScope = resolveScope(matched?.scope ?? parsed.scope, this.host);
 
 				if (res.action === "rename") {
-					const renamed = await this.renamePrompt(parsed.name, selectedScope, sessionId);
+					const renamed = await this.renamePrompt(
+						matched?.name ?? parsed.name,
+						selectedScope,
+						sessionId,
+						matched?.sourceDir,
+					);
 					if (renamed) {
-						preferredSelection = `[${formatScope(selectedScope)}] ${renamed}`;
+						const label = this.formatRefLabel({
+							scope: selectedScope,
+							sourceDir: matched?.sourceDir,
+						});
+						preferredSelection = `[${label}] ${renamed}`;
 					} else {
 						preferredSelection = res.choice;
 					}
 					continue;
 				}
 
-				targetFile = parsed.name;
+				targetFile = matched?.name ?? parsed.name;
 				targetScope = selectedScope;
+				targetSourceDir = matched?.sourceDir;
 				break;
 			}
 		}
 
 		const resolvedTargetScope = resolveScope(targetScope, this.host);
-		const content = await this.storage.read(targetFile, resolvedTargetScope);
+		const resolvedSourceDir =
+			resolvedTargetScope === PromptScope.Local
+				? (targetSourceDir ?? this.storage.getLocalDirectory())
+				: undefined;
+		const content = await this.storage.read(
+			targetFile,
+			resolvedTargetScope,
+			resolvedSourceDir,
+		);
 		if (content === null) {
 			this.ui.notify(`Could not read ${targetFile}`, "error");
 			return false;
@@ -861,13 +1102,10 @@ export class PromptService {
 		}
 
 		const editScope = resolvedTargetScope;
-		await this.storage.write(targetFile, updated, editScope);
+		await this.storage.write(targetFile, updated, editScope, resolvedSourceDir);
 		await this.updateStatus(sessionId);
 
-		const targetDir =
-			editScope === PromptScope.Local
-				? this.storage.getLocalDirectory()
-				: this.storage.getGlobalDirectory(editScope);
+		const targetDir = this.targetDirFor(editScope, resolvedSourceDir);
 		const fullPath = path.join(targetDir, targetFile);
 
 		logger.info("PROMPT_EDIT", `Edited ${targetFile}`, { fullPath });
@@ -887,42 +1125,69 @@ export class PromptService {
 
 		const choice = await this.ui.select(
 			"Select prompt to delete",
-			files.map((f) => `[${formatScope(f.scope)}] ${f.name}`),
+			files.map((f) => `[${this.formatFileLabel(f)}] ${f.name}`),
 		);
 		if (!choice) return false;
 
+		const matched = this.findFileForOption(choice, files);
 		const parsed = this.parseOption(choice);
-		const target = parsed.name;
-		const targetScope = parsed.scope;
+		const target = matched?.name ?? parsed.name;
+		const targetScope = matched?.scope ?? parsed.scope;
+		const resolvedScope = targetScope
+			? resolveScope(targetScope, this.host)
+			: undefined;
+		const resolvedSourceDir =
+			resolvedScope === PromptScope.Local
+				? (matched?.sourceDir ?? this.storage.getLocalDirectory())
+				: undefined;
+		const originTag = matched
+			? this.formatFileLabel(matched)
+			: (targetScope ?? "all scopes");
 
 		const confirmed = await this.ui.confirm(
 			"Confirm Deletion",
-			`Are you sure you want to permanently delete "${target}" (${targetScope ?? "all scopes"})?`,
+			`Are you sure you want to permanently delete "${target}" (${originTag})?${matched ? `\n${matched.path}` : ""}`,
 		);
 		if (!confirmed) {
 			this.ui.notify("Deletion cancelled.", "info");
 			return false;
 		}
 
-		const deleted = await this.storage.delete(target, targetScope);
+		const deleted = await this.storage.delete(
+			target,
+			targetScope,
+			resolvedSourceDir,
+		);
 		if (!deleted) {
 			this.ui.notify(`Failed to delete "${target}".`, "error");
 			return false;
 		}
 
-		const config = await this.getCurrentConfig(sessionId);
-		config.activePrompts = config.activePrompts.filter(
-			(p) => !(p.name === target && (!targetScope || p.scope === targetScope)),
-		);
-
-		if (config.file === target) {
+		if (resolvedScope) {
+			await this.syncCrossDirectoryReferences(
+				{
+					name: target,
+					scope: resolvedScope,
+					...(resolvedSourceDir ? { sourceDir: resolvedSourceDir } : {}),
+				},
+				null,
+				sessionId,
+			);
+		} else {
+			const config = await this.getCurrentConfig(sessionId);
+			config.activePrompts = config.activePrompts.filter(
+				(p) => p.name !== target,
+			);
 			config.file = config.activePrompts[0]?.name ?? null;
 			config.scope = config.activePrompts[0]?.scope;
+			await this.sessionState.setSessionConfig(sessionId, config);
+			await this.updateStatus(sessionId);
 		}
 
-		await this.sessionState.setSessionConfig(sessionId, config);
-		await this.updateStatus(sessionId);
-		logger.info("PROMPT_DELETE", `Deleted ${target}`, { targetScope });
+		logger.info("PROMPT_DELETE", `Deleted ${target}`, {
+			targetScope,
+			sourceDir: resolvedSourceDir,
+		});
 		this.ui.notify(
 			`Deleted "${target}". Takes effect on your next message.`,
 			"info",
@@ -930,12 +1195,56 @@ export class PromptService {
 		return true;
 	}
 
+	private buildMoveDestinations(
+		sourceScope: PromptScope,
+		sourceDir: string | undefined,
+	): MoveDestination[] {
+		const currentLocalDir = this.storage.getLocalDirectory();
+		const inCurrentLocal =
+			sourceScope === PromptScope.Local &&
+			(!sourceDir || sameFsPath(sourceDir, currentLocalDir));
+
+		const targets: MoveDestination[] = [];
+		for (const dest of SCOPE_DESTINATIONS) {
+			if (dest.scope === PromptScope.Local) {
+				if (!inCurrentLocal) {
+					targets.push({
+						label: dest.label,
+						scope: PromptScope.Local,
+						sourceDir: currentLocalDir,
+					});
+				}
+			} else if (dest.scope !== sourceScope) {
+				targets.push({ label: dest.label, scope: dest.scope });
+			}
+		}
+
+		const localDirs = this.storage.getLocalDirectories?.() ?? [];
+		for (const dir of localDirs.slice(1)) {
+			if (
+				sourceScope === PromptScope.Local &&
+				sourceDir &&
+				sameFsPath(dir, sourceDir)
+			) {
+				continue;
+			}
+			const origin = formatLocalOrigin(dir, currentLocalDir);
+			targets.push({
+				label: `[${origin}] Parent directory (${dir})`,
+				scope: PromptScope.Local,
+				sourceDir: dir,
+			});
+		}
+
+		return targets;
+	}
+
 	/**
-	 * Move a prompt file from one scope to another. The scope it already lives
-	 * in is never offered as a destination, so the picker only shows a real
-	 * move. An existing file at the destination is an overwrite, and cancelling
-	 * that confirm returns to the destination picker rather than abandoning the
-	 * move halfway through.
+	 * Move a prompt file from one scope (or local directory) to another. The
+	 * directory it already lives in is never offered as a destination, so the
+	 * picker only shows a real move. An existing file at the destination is an
+	 * overwrite, and cancelling that confirm returns to the destination picker
+	 * rather than abandoning the move halfway through.
 	 */
 	async movePrompt(sessionId: string): Promise<boolean> {
 		const files = await this.storage.list();
@@ -946,17 +1255,23 @@ export class PromptService {
 
 		const choice = await this.ui.select(
 			"Select prompt to move",
-			files.map((f) => `[${formatScope(f.scope)}] ${f.name}`),
+			files.map((f) => `[${this.formatFileLabel(f)}] ${f.name}`),
 		);
 		if (!choice) return false;
 
+		const matched = this.findFileForOption(choice, files);
 		const parsed = this.parseOption(choice);
-		const sourceScope = resolveScope(parsed.scope, this.host);
-		const targets = SCOPE_DESTINATIONS.filter((d) => d.scope !== sourceScope);
+		const promptName = matched?.name ?? parsed.name;
+		const sourceScope = resolveScope(matched?.scope ?? parsed.scope, this.host);
+		const sourceDir =
+			sourceScope === PromptScope.Local
+				? (matched?.sourceDir ?? this.storage.getLocalDirectory())
+				: undefined;
+		const targets = this.buildMoveDestinations(sourceScope, sourceDir);
 
 		while (true) {
 			const targetChoice = await this.ui.select(
-				`Move "${parsed.name}" to:`,
+				`Move "${promptName}" to:`,
 				targets.map((d) => d.label),
 			);
 			const target = targets.find((d) => d.label === targetChoice);
@@ -965,68 +1280,81 @@ export class PromptService {
 				return false;
 			}
 			const destScope = target.scope;
+			const destSourceDir =
+				destScope === PromptScope.Local
+					? (target.sourceDir ?? this.storage.getLocalDirectory())
+					: undefined;
 
-			const content = await this.storage.read(parsed.name, sourceScope);
+			const content = await this.storage.read(
+				promptName,
+				sourceScope,
+				sourceDir,
+			);
 			if (content === null) {
-				this.ui.notify(`Could not read "${parsed.name}".`, "error");
+				this.ui.notify(`Could not read "${promptName}".`, "error");
 				return false;
 			}
 
-			const existing = await this.storage.read(parsed.name, destScope);
+			const existing = await this.storage.read(
+				promptName,
+				destScope,
+				destSourceDir,
+			);
+			const destLabel = this.formatRefLabel({
+				scope: destScope,
+				sourceDir: destSourceDir,
+			});
 			if (existing !== null) {
 				const overwrite = await this.ui.confirm(
 					"Confirm Overwrite",
-					`"${parsed.name}" already exists in ${formatScope(destScope)} scope. Overwrite it?`,
+					`"${promptName}" already exists in ${destLabel} scope. Overwrite it?`,
 				);
 				if (!overwrite) continue;
 			}
 
 			// Write first: a failed write must leave the source intact, never a
 			// prompt deleted from both scopes.
-			await this.storage.write(parsed.name, content, destScope);
-			const deleted = await this.storage.delete(parsed.name, sourceScope);
+			await this.storage.write(promptName, content, destScope, destSourceDir);
+			const deleted = await this.storage.delete(
+				promptName,
+				sourceScope,
+				sourceDir,
+			);
 			if (!deleted) {
-				await this.storage.delete(parsed.name, destScope);
+				await this.storage.delete(promptName, destScope, destSourceDir);
 				this.ui.notify(
-					`Could not remove "${parsed.name}" from ${formatScope(sourceScope)} scope. Move cancelled.`,
+					`Could not remove "${promptName}" from ${this.formatRefLabel({ scope: sourceScope, sourceDir })} scope. Move cancelled.`,
 					"error",
 				);
 				return false;
 			}
 
-			const config = await this.getCurrentConfig(sessionId);
-			// A ref for the destination already active means the same file name
-			// is loaded twice after the move; keep the existing one and drop the
-			// moved ref rather than injecting the prompt twice.
-			const destAlreadyActive = config.activePrompts.some(
-				(p) => p.name === parsed.name && p.scope === destScope,
-			);
-			const movedRefs = config.activePrompts.filter(
-				(p) => p.name === parsed.name && p.scope === sourceScope,
-			);
-			if (movedRefs.length > 0) {
-				config.activePrompts = destAlreadyActive
-					? config.activePrompts.filter((p) => !movedRefs.includes(p))
-					: config.activePrompts.map((p) =>
-							movedRefs.includes(p) ? { ...p, scope: destScope } : p,
-						);
-				config.file = config.activePrompts[0]?.name ?? null;
-				config.scope = config.activePrompts[0]?.scope;
-				await this.sessionState.setSessionConfig(sessionId, config);
-				await this.updateStatus(sessionId);
-			}
+			const fromTarget: PromptRefTarget = {
+				name: promptName,
+				scope: sourceScope,
+				...(sourceDir ? { sourceDir } : {}),
+			};
+			const toTarget: PromptRefTarget = {
+				name: promptName,
+				scope: destScope,
+				...(destSourceDir ? { sourceDir: destSourceDir } : {}),
+			};
+			await this.syncCrossDirectoryReferences(fromTarget, toTarget, sessionId);
 
-			const destDir =
-				destScope === PromptScope.Local
-					? this.storage.getLocalDirectory()
-					: this.storage.getGlobalDirectory(destScope);
-			logger.info("PROMPT_MOVE", `Moved ${parsed.name}`, {
+			const destDir = this.targetDirFor(destScope, destSourceDir);
+			const sourceLabel = this.formatRefLabel({
+				scope: sourceScope,
+				sourceDir,
+			});
+			logger.info("PROMPT_MOVE", `Moved ${promptName}`, {
 				sourceScope,
+				sourceDir,
 				destScope,
-				fullPath: path.join(destDir, parsed.name),
+				destSourceDir,
+				fullPath: path.join(destDir, promptName),
 			});
 			this.ui.notify(
-				`Moved [${formatScope(sourceScope)}] "${parsed.name}" to [${formatScope(destScope)}].\nPath: ${path.join(destDir, parsed.name)}`,
+				`Moved [${sourceLabel}] "${promptName}" to [${destLabel}].\nPath: ${path.join(destDir, promptName)}`,
 				"info",
 			);
 			return true;
@@ -1057,7 +1385,7 @@ export class PromptService {
 		if (favs !== null && favs.length > 0) {
 			const files = await this.storage.list();
 			const validFavs = favs.filter((fav) =>
-				files.some((f) => f.name === fav.name && f.scope === fav.scope),
+				files.some((f) => this.isRefMatchingFile(fav, f)),
 			);
 			if (validFavs.length === 0) {
 				await this.defaultPrompt.set(undefined);
@@ -1076,7 +1404,9 @@ export class PromptService {
 				decided: true,
 			});
 			await this.updateStatus(sessionId);
-			const label = validFavs.map((f) => `[${formatScope(f.scope)}] "${f.name}"`).join(" + ");
+			const label = validFavs
+				.map((f) => `[${this.formatRefLabel(f)}] "${f.name}"`)
+				.join(" + ");
 			logger.info("DEFAULT_APPLY", `Applied default ${label}`, { sessionId });
 			this.ui.notify(`Default system prompt(s) ${label} applied.`, "info");
 			return true;
@@ -1149,13 +1479,16 @@ export class PromptService {
 					await this.createNewPrompt(
 						sessionId,
 						CREATE_ACTION_SCOPE[result.action],
-						this.refsFromIds(result.selectedIds),
+						this.refsFromIds(result.selectedIds, files),
 					);
 					return;
 				}
 
 				// Ticking nothing saves (None) as the project default.
-				await this.finishSelection(sessionId, this.refsFromIds(result.selectedIds));
+				await this.finishSelection(
+					sessionId,
+					this.refsFromIds(result.selectedIds, files),
+				);
 				return;
 			}
 		}
@@ -1166,7 +1499,7 @@ export class PromptService {
 			CREATE_NEW_OMP_OPTION,
 			CREATE_NEW_PI_OPTION,
 			CREATE_NEW_LOCAL_OPTION,
-			...files.map((f) => `[${formatScope(f.scope)}] ${f.name}`),
+			...files.map((f) => `[${this.formatFileLabel(f)}] ${f.name}`),
 		];
 
 		// ponytail: one log for the whole interaction. The outcome branches below
@@ -1215,16 +1548,21 @@ export class PromptService {
 			return;
 		}
 
+		const matched = this.findFileForOption(choice, files);
 		const parsed = this.parseOption(choice);
-		const file = parsed.name === NONE_OPTION ? null : parsed.name;
-		const chosenScope = resolveScope(parsed.scope, this.host);
+		const file = parsed.name === NONE_OPTION ? null : (matched?.name ?? parsed.name);
+		const chosenScope = resolveScope(matched?.scope ?? parsed.scope, this.host);
 		const activePrompts: ActivePromptRef[] = file
-			? [{ name: file, scope: chosenScope }]
+			? [
+					matched
+						? this.toActiveRef(matched)
+						: { name: file, scope: chosenScope },
+				]
 			: [];
 
 		const config: SessionPromptConfig = {
 			file,
-			scope: parsed.scope,
+			scope: activePrompts[0]?.scope ?? parsed.scope,
 			activePrompts,
 			mode: "append",
 			enabled: true,
@@ -1232,14 +1570,16 @@ export class PromptService {
 		};
 
 		await this.sessionState.setSessionConfig(sessionId, config);
-		await this.defaultPrompt.set(file ? [{ name: file, scope: chosenScope }] : null);
+		await this.defaultPrompt.set(activePrompts.length > 0 ? activePrompts : null);
 		await this.updateStatus(sessionId);
 		logger.info("MODAL_SELECT", `Modal selected ${file ?? "none"}`, {
 			sessionId,
-			scope: parsed.scope,
+			scope: activePrompts[0]?.scope,
 		});
 		if (file) {
-			const scopeLabel = parsed.scope ? `[${parsed.scope}] ` : "";
+			const scopeLabel = activePrompts[0]
+				? `[${this.formatRefLabel(activePrompts[0])}] `
+				: "";
 			this.ui.notify(
 				`System prompt ${scopeLabel}"${file}" activated. Takes effect on your next message.`,
 				"info",
@@ -1250,6 +1590,7 @@ export class PromptService {
 	async getPathsSummary(sessionId: string): Promise<string[]> {
 		const config = await this.getCurrentConfig(sessionId);
 		const files = await this.storage.list();
+		const currentLocalDir = this.storage.getLocalDirectory();
 
 		const lines: string[] = [
 			"=== System Prompt Switch — Paths ===",
@@ -1262,17 +1603,18 @@ export class PromptService {
 			lines.push("  (None / Default)");
 		} else {
 			for (const p of activeList) {
-				const dir =
-					p.scope === PromptScope.Local
-						? this.storage.getLocalDirectory()
-						: this.storage.getGlobalDirectory(p.scope);
-				lines.push(`  • [${formatScope(p.scope)}] ${path.join(dir, p.name)}`);
+				const dir = this.targetDirFor(p.scope, p.sourceDir);
+				lines.push(`  • [${this.formatRefLabel(p)}] ${path.join(dir, p.name)}`);
 			}
 		}
 
 		lines.push("");
 		lines.push("Directories:");
-		lines.push(`  Local: ${this.storage.getLocalDirectory()}`);
+		lines.push(`  Local: ${currentLocalDir}`);
+		const inheritedDirs = (this.storage.getLocalDirectories?.() ?? []).slice(1);
+		for (const dir of inheritedDirs) {
+			lines.push(`  [${formatLocalOrigin(dir, currentLocalDir)}]: ${dir}`);
+		}
 		lines.push(`  OMP:   ${this.storage.getGlobalDirectory(PromptScope.GlobalOmp)}`);
 		lines.push(`  PI:    ${this.storage.getGlobalDirectory(PromptScope.GlobalPi)}`);
 
@@ -1281,8 +1623,9 @@ export class PromptService {
 		if (files.length === 0) {
 			lines.push("  (none)");
 		} else {
+			const labelWidth = Math.max(...files.map((f) => this.formatFileLabel(f).length));
 			for (const f of files) {
-				lines.push(`  • [${formatScope(f.scope).padEnd(5)}] ${f.path}`);
+				lines.push(`  • [${this.formatFileLabel(f).padEnd(labelWidth)}] ${f.path}`);
 			}
 		}
 
@@ -1312,16 +1655,22 @@ export class PromptService {
 				loadExtensionContextTemplate(),
 				activeList,
 				config.mode,
+				this.storage.getLocalDirectory(),
 			),
 		};
 
 		const chunks: CustomPromptChunk[] = [extensionContext];
 		for (const promptRef of activeList) {
-			const content = await this.storage.read(promptRef.name, promptRef.scope);
+			const content = await this.storage.read(
+				promptRef.name,
+				promptRef.scope,
+				promptRef.sourceDir,
+			);
 			if (content && content.trim().length > 0) {
 				chunks.push({
 					name: promptRef.name,
 					scope: promptRef.scope,
+					originLabel: this.formatRefLabel(promptRef),
 					content,
 				});
 			}
@@ -1337,6 +1686,8 @@ export class PromptService {
 			config.file = config.activePrompts[0]?.name ?? null;
 			config.scope = config.activePrompts[0]?.scope;
 			await this.sessionState.setSessionConfig(sessionId, config);
+		}
+		if (this.ui.hasUI()) {
 			await this.updateStatus(sessionId);
 		}
 

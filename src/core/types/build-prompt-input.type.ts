@@ -6,6 +6,7 @@ import type { SkillItem } from "./skill-item.type";
 export interface CustomPromptChunk {
 	name?: string;
 	scope?: PromptScope;
+	originLabel?: string;
 	content: string;
 }
 

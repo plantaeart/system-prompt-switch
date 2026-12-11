@@ -36,4 +36,6 @@ export enum FixturePrompt {
 
 	/** In-memory only; mirrors a same-named file on disk. */
 	Duplicate = "duplicate.md",
+	ParentShared = "parent-shared.md",
+	GrandparentRules = "grandparent-rules.md",
 }

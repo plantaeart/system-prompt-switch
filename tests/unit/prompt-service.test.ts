@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it } from "bun:test";
 import { NONE_OPTION, PromptService, SCOPE_DESTINATIONS } from "../../src/core/prompt-service";
+import { formatLocalOrigin, replacePromptRefInList } from "../../src/core/prompt-scope-label";
+import type { PromptRefTarget } from "../../src/core/types/active-prompt-ref.type";
 import type { PromptFileInfo } from "../../src/core/types/prompt-file-info.type";
 import type { SessionPromptConfig } from "../../src/core/types/session-prompt-config.type";
 import type { SessionStatePort } from "../../src/ports/session-state.port";
@@ -39,21 +41,58 @@ function destinationFor(scope: PromptScope): string {
 
 class MockStorage implements StoragePort {
 	localFiles = new Map<string, string>();
+	parentLocalFiles = new Map<string, string>();
+	grandparentLocalFiles = new Map<string, string>();
 	/** Backed by the detected host (omp in this repo's dev env). */
 	globalFiles = new Map<string, string>();
 	piFiles = new Map<string, string>();
+
+	static readonly LOCAL_DIR = "/prompts/local";
+	static readonly PARENT_DIR = "/prompts";
+	static readonly GRANDPARENT_DIR = "/";
+	static readonly PARENT_LABEL = formatLocalOrigin(MockStorage.PARENT_DIR, MockStorage.LOCAL_DIR);
+	static readonly GRANDPARENT_LABEL = formatLocalOrigin(MockStorage.GRANDPARENT_DIR, MockStorage.LOCAL_DIR);
 
 	get files(): Map<string, string> {
 		return this.globalFiles;
 	}
 
+	private localMapFor(sourceDir?: string): Map<string, string> {
+		if (sourceDir === MockStorage.PARENT_DIR) return this.parentLocalFiles;
+		if (sourceDir === MockStorage.GRANDPARENT_DIR) return this.grandparentLocalFiles;
+		return this.localFiles;
+	}
+
 	async list(): Promise<PromptFileInfo[]> {
 		const locals = Array.from(this.localFiles.entries()).map(([name, content]) => ({
 			name,
-			path: `/prompts/local/${name}`,
+			path: `${MockStorage.LOCAL_DIR}/${name}`,
 			scope: PromptScope.Local as PromptScope,
 			sizeChars: content.length,
 			modifiedAt: 1000,
+			sourceDir: MockStorage.LOCAL_DIR,
+			inherited: false,
+			originLabel: "local",
+		}));
+		const parentLocals = Array.from(this.parentLocalFiles.entries()).map(([name, content]) => ({
+			name,
+			path: `${MockStorage.PARENT_DIR}/${name}`,
+			scope: PromptScope.Local as PromptScope,
+			sizeChars: content.length,
+			modifiedAt: 1000,
+			sourceDir: MockStorage.PARENT_DIR,
+			inherited: true,
+			originLabel: MockStorage.PARENT_LABEL,
+		}));
+		const grandparentLocals = Array.from(this.grandparentLocalFiles.entries()).map(([name, content]) => ({
+			name,
+			path: `${MockStorage.GRANDPARENT_DIR}/${name}`,
+			scope: PromptScope.Local as PromptScope,
+			sizeChars: content.length,
+			modifiedAt: 1000,
+			sourceDir: MockStorage.GRANDPARENT_DIR,
+			inherited: true,
+			originLabel: MockStorage.GRANDPARENT_LABEL,
 		}));
 		const ompGlobals = Array.from(this.globalFiles.entries()).map(
 			([name, content]) => ({
@@ -73,15 +112,25 @@ class MockStorage implements StoragePort {
 				modifiedAt: 1000,
 			}),
 		);
-		return [...locals, ...ompGlobals, ...piGlobals];
+		return [...locals, ...parentLocals, ...grandparentLocals, ...ompGlobals, ...piGlobals];
 	}
 
-	async read(name: string, scope?: PromptScope): Promise<string | null> {
-		if (scope === PromptScope.Local) return this.localFiles.get(name) ?? null;
+	async read(name: string, scope?: PromptScope, sourceDir?: string): Promise<string | null> {
+		if (scope === PromptScope.Local) {
+			if (sourceDir !== undefined) return this.localMapFor(sourceDir).get(name) ?? null;
+			return (
+				this.localFiles.get(name) ??
+				this.parentLocalFiles.get(name) ??
+				this.grandparentLocalFiles.get(name) ??
+				null
+			);
+		}
 		if (scope === OTHER_SCOPE) return this.piFiles.get(name) ?? null;
 		if (scope === HOST_SCOPE) return this.globalFiles.get(name) ?? null;
 		return (
 			this.localFiles.get(name) ??
+			this.parentLocalFiles.get(name) ??
+			this.grandparentLocalFiles.get(name) ??
 			this.globalFiles.get(name) ??
 			this.piFiles.get(name) ??
 			null
@@ -92,14 +141,15 @@ class MockStorage implements StoragePort {
 		name: string,
 		content: string,
 		scope: PromptScope = HOST_SCOPE,
+		sourceDir?: string,
 	): Promise<void> {
-		if (scope === PromptScope.Local) this.localFiles.set(name, content);
+		if (scope === PromptScope.Local) this.localMapFor(sourceDir).set(name, content);
 		else if (scope === OTHER_SCOPE) this.piFiles.set(name, content);
 		else this.globalFiles.set(name, content);
 	}
 
-	async delete(name: string, scope?: PromptScope): Promise<boolean> {
-		if (scope === PromptScope.Local) return this.localFiles.delete(name);
+	async delete(name: string, scope?: PromptScope, sourceDir?: string): Promise<boolean> {
+		if (scope === PromptScope.Local) return this.localMapFor(sourceDir).delete(name);
 		if (scope === OTHER_SCOPE) return this.piFiles.delete(name);
 		if (scope === HOST_SCOPE) return this.globalFiles.delete(name);
 		return (
@@ -109,10 +159,10 @@ class MockStorage implements StoragePort {
 		);
 	}
 
-	async rename(oldName: string, newName: string, scope?: PromptScope): Promise<boolean> {
+	async rename(oldName: string, newName: string, scope?: PromptScope, sourceDir?: string): Promise<boolean> {
 		const map =
 			scope === PromptScope.Local
-				? this.localFiles
+				? this.localMapFor(sourceDir)
 				: scope === OTHER_SCOPE
 					? this.piFiles
 					: this.globalFiles;
@@ -124,13 +174,20 @@ class MockStorage implements StoragePort {
 	}
 
 	getGlobalDirectory(scope?: PromptScope): string {
-		if (scope === PromptScope.Local) return "/prompts/local";
+		if (scope === PromptScope.Local) return MockStorage.LOCAL_DIR;
 		if (scope === OTHER_SCOPE) return "/prompts/other-global";
 		return "/prompts/host-global";
 	}
 
 	getLocalDirectory(): string {
-		return "/prompts/local";
+		return MockStorage.LOCAL_DIR;
+	}
+
+	getLocalDirectories(): string[] {
+		const dirs = [MockStorage.LOCAL_DIR];
+		if (this.parentLocalFiles.size > 0) dirs.push(MockStorage.PARENT_DIR);
+		if (this.grandparentLocalFiles.size > 0) dirs.push(MockStorage.GRANDPARENT_DIR);
+		return dirs;
 	}
 
 	setCwd(_cwd: string): void {}
@@ -138,6 +195,7 @@ class MockStorage implements StoragePort {
 
 class MockSessionState implements SessionStatePort {
 	sessions = new Map<string, SessionPromptConfig>();
+	syncCalls: Array<{ from: PromptRefTarget; to: PromptRefTarget | null }> = [];
 
 	async getSessionConfig(sessionId: string): Promise<SessionPromptConfig | null> {
 		return this.sessions.get(sessionId) ?? null;
@@ -148,6 +206,33 @@ class MockSessionState implements SessionStatePort {
 		config: SessionPromptConfig,
 	): Promise<void> {
 		this.sessions.set(sessionId, { ...config });
+	}
+
+	async syncPromptReferences(from: PromptRefTarget, to: PromptRefTarget | null): Promise<void> {
+		this.syncCalls.push({ from, to });
+		for (const [sid, config] of this.sessions.entries()) {
+			const list =
+				config.activePrompts && config.activePrompts.length > 0
+					? config.activePrompts
+					: config.file
+						? [{ name: config.file, scope: config.scope ?? HOST_SCOPE }]
+						: [];
+			if (list.length === 0) continue;
+			const { refs, changed } = replacePromptRefInList(
+				list,
+				from,
+				to,
+				undefined,
+				MockStorage.LOCAL_DIR,
+			);
+			if (!changed) continue;
+			this.sessions.set(sid, {
+				...config,
+				activePrompts: refs,
+				file: refs[0]?.name ?? null,
+				scope: refs[0]?.scope,
+			});
+		}
 	}
 }
 
@@ -1614,6 +1699,150 @@ describe("PromptService", () => {
 			expect(typeof devItem?.loadContent).toBe("function");
 			const content = await devItem?.loadContent?.();
 			expect(content).toBe("Dev content preview test");
+		});
+	});
+
+	describe("ancestor directory inheritance and cross-directory sync", () => {
+		it("presents inherited A/B/C prompts in startup modal without pre-ticking them and activates chosen ones", async () => {
+			storage.localFiles.set(FixturePrompt.Duplicate, "From C");
+			storage.parentLocalFiles.set(FixturePrompt.Duplicate, "From B");
+			storage.grandparentLocalFiles.set(FixturePrompt.GrandparentRules, "From A");
+
+			ui.multiSelectResult = {
+				selectedIds: [
+					`[local] ${FixturePrompt.Duplicate}`,
+					`[${MockStorage.PARENT_LABEL}] ${FixturePrompt.Duplicate}`,
+					`[${MockStorage.GRANDPARENT_LABEL}] ${FixturePrompt.GrandparentRules}`,
+				],
+			};
+
+			await service.promptNewSessionModal("sess-abc");
+
+			const offered = ui.multiSelectOfferedItems[0];
+			const promptItems = offered.filter((it) => !it.isSpecial);
+			expect(promptItems.map((it) => it.label)).toEqual([
+				`[local] ${FixturePrompt.Duplicate}`,
+				`[${MockStorage.PARENT_LABEL}] ${FixturePrompt.Duplicate}`,
+				`[${MockStorage.GRANDPARENT_LABEL}] ${FixturePrompt.GrandparentRules}`,
+			]);
+			expect(promptItems.every((it) => it.selected === false)).toBe(true);
+
+			const built = await service.resolvePromptForTurn("sess-abc", { basePrompt: "Base" });
+			expect(built).toContain("From C");
+			expect(built).toContain("From B");
+			expect(built).toContain("From A");
+			expect(built).toContain(`### [local] ${FixturePrompt.Duplicate}`);
+			expect(built).toContain(`### [${MockStorage.PARENT_LABEL}] ${FixturePrompt.Duplicate}`);
+			expect(built).toContain(`### [${MockStorage.GRANDPARENT_LABEL}] ${FixturePrompt.GrandparentRules}`);
+		});
+
+		it("supports selecting ancestor prompts by [local:↑N dir] argument tokens and completions", async () => {
+			storage.localFiles.set(FixturePrompt.Duplicate, "From C");
+			storage.parentLocalFiles.set(FixturePrompt.Duplicate, "From B");
+			storage.grandparentLocalFiles.set(FixturePrompt.GrandparentRules, "From A");
+
+			const completions = await service.completePromptArgs(`[${MockStorage.PARENT_LABEL}] `);
+			expect(completions?.some((c) => c.value.includes(FixturePrompt.GrandparentRules))).toBe(true);
+
+			await service.selectPrompt(
+				"sess-arg-ancestor",
+				`[${MockStorage.PARENT_LABEL}] ${FixturePrompt.Duplicate} [${MockStorage.GRANDPARENT_LABEL}] ${FixturePrompt.GrandparentRules}`,
+			);
+			const built = await service.resolvePromptForTurn("sess-arg-ancestor", { basePrompt: "Base" });
+			expect(built).toContain("From B");
+			expect(built).toContain("From A");
+			expect(built).not.toContain("From C");
+		});
+
+		it("allows creating a same-named local prompt in C even when B already defines it", async () => {
+			storage.parentLocalFiles.set(FixturePrompt.ParentShared, "From B");
+			ui.inputValue = FixturePrompt.ParentShared;
+			ui.editorValue = "From C";
+
+			const created = await service.createNewPrompt("sess-create-c", PromptScope.Local);
+
+			expect(created).toBe(FixturePrompt.ParentShared);
+			expect(storage.localFiles.get(FixturePrompt.ParentShared)).toBe("From C");
+			expect(storage.parentLocalFiles.get(FixturePrompt.ParentShared)).toBe("From B");
+		});
+
+		it("supports editing, renaming, deleting, and moving inherited parent prompts and syncs references", async () => {
+			storage.parentLocalFiles.set(FixturePrompt.ParentShared, "Parent v1");
+			ui.selectPromptToEditResults = [
+				{ action: "edit", choice: `[${MockStorage.PARENT_LABEL}] ${FixturePrompt.ParentShared}` },
+			];
+			ui.editorValue = "Parent v2";
+
+			expect(await service.editPrompt("sess-edit")).toBe(true);
+			expect(storage.parentLocalFiles.get(FixturePrompt.ParentShared)).toBe("Parent v2");
+			expect(storage.localFiles.has(FixturePrompt.ParentShared)).toBe(false);
+
+			// Rename inherited prompt via Ctrl+N -> Edit
+			ui.selectPromptToEditResults = [
+				{ action: "rename", choice: `[${MockStorage.PARENT_LABEL}] ${FixturePrompt.ParentShared}` },
+				{ action: "edit", choice: `[${MockStorage.PARENT_LABEL}] ${FixturePrompt.New}` },
+			];
+			ui.inputValue = FixturePrompt.New;
+			ui.editorValue = "Parent v3";
+
+			expect(await service.editPrompt("sess-rename")).toBe(true);
+			expect(storage.parentLocalFiles.has(FixturePrompt.ParentShared)).toBe(false);
+			expect(storage.parentLocalFiles.get(FixturePrompt.New)).toBe("Parent v3");
+			expect(sessionState.syncCalls.some((c) => c.from.name === FixturePrompt.ParentShared && c.to?.name === FixturePrompt.New)).toBe(true);
+			expect(defaults.syncCalls.some((c) => c.from.name === FixturePrompt.ParentShared && c.to?.name === FixturePrompt.New)).toBe(true);
+
+			// Move inherited prompt to current local dir C
+			ui.selectChoices = [
+				`[${MockStorage.PARENT_LABEL}] ${FixturePrompt.New}`,
+				destinationFor(PromptScope.Local),
+			];
+			expect(await service.movePrompt("sess-move")).toBe(true);
+			expect(storage.parentLocalFiles.has(FixturePrompt.New)).toBe(false);
+			expect(storage.localFiles.get(FixturePrompt.New)).toBe("Parent v3");
+			expect(
+				sessionState.syncCalls.some(
+					(c) =>
+						c.from.name === FixturePrompt.New &&
+						c.from.sourceDir === MockStorage.PARENT_DIR &&
+						c.to?.sourceDir === MockStorage.LOCAL_DIR,
+				),
+			).toBe(true);
+			expect(
+				defaults.syncCalls.some(
+					(c) =>
+						c.from.name === FixturePrompt.New &&
+						c.from.sourceDir === MockStorage.PARENT_DIR &&
+						c.to?.sourceDir === MockStorage.LOCAL_DIR,
+				),
+			).toBe(true);
+
+			// Delete remaining inherited prompt
+			storage.grandparentLocalFiles.set(FixturePrompt.GrandparentRules, "From A");
+			ui.selectChoice = `[${MockStorage.GRANDPARENT_LABEL}] ${FixturePrompt.GrandparentRules}`;
+			ui.confirmValue = true;
+			expect(await service.deletePrompt("sess-del")).toBe(true);
+			expect(storage.grandparentLocalFiles.has(FixturePrompt.GrandparentRules)).toBe(false);
+			expect(
+				defaults.syncCalls.some(
+					(c) =>
+						c.from.name === FixturePrompt.GrandparentRules &&
+						c.from.sourceDir === MockStorage.GRANDPARENT_DIR &&
+						c.to === null,
+				),
+			).toBe(true);
+		});
+
+		it("supports moving a current local prompt up to an existing parent directory", async () => {
+			storage.localFiles.set(FixturePrompt.A, "Local A");
+			storage.parentLocalFiles.set(FixturePrompt.B, "Existing B");
+			ui.selectChoices = [
+				`[local] ${FixturePrompt.A}`,
+				`[${MockStorage.PARENT_LABEL}] Parent directory (${MockStorage.PARENT_DIR})`,
+			];
+
+			expect(await service.movePrompt("sess-move-up")).toBe(true);
+			expect(storage.localFiles.has(FixturePrompt.A)).toBe(false);
+			expect(storage.parentLocalFiles.get(FixturePrompt.A)).toBe("Local A");
 		});
 	});
 });
