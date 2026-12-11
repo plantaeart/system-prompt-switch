@@ -1146,7 +1146,7 @@ export class PromptService {
 
 		const confirmed = await this.ui.confirm(
 			"Confirm Deletion",
-			`Are you sure you want to permanently delete "${target}" (${originTag})?`,
+			`Are you sure you want to permanently delete "${target}" (${originTag})?${matched ? `\n${matched.path}` : ""}`,
 		);
 		if (!confirmed) {
 			this.ui.notify("Deletion cancelled.", "info");
@@ -1623,8 +1623,9 @@ export class PromptService {
 		if (files.length === 0) {
 			lines.push("  (none)");
 		} else {
+			const labelWidth = Math.max(...files.map((f) => this.formatFileLabel(f).length));
 			for (const f of files) {
-				lines.push(`  • [${this.formatFileLabel(f).padEnd(5)}] ${f.path}`);
+				lines.push(`  • [${this.formatFileLabel(f).padEnd(labelWidth)}] ${f.path}`);
 			}
 		}
 

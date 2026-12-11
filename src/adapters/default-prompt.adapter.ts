@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { resolveHostPaths } from "../core/paths";
+import { writeFileAtomic } from "../core/write-file-atomic";
 import { replacePromptRefInList } from "../core/prompt-scope-label";
 import type { ActivePromptRef, PromptRefTarget } from "../core/types/active-prompt-ref.type";
 import type { DefaultPromptPort } from "../ports/default-prompt.port";
@@ -35,14 +36,6 @@ export class DefaultPromptAdapter implements DefaultPromptPort {
 		return Array.isArray(val) ? val : [val];
 	}
 
-	private writeAll(all: DefaultsFile): void {
-		fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
-		// Temp file + rename: a crash mid-write never leaves a half-written file.
-		const tmp = `${this.filePath}.${process.pid}.tmp`;
-		fs.writeFileSync(tmp, JSON.stringify(all, null, 2), "utf-8");
-		fs.renameSync(tmp, this.filePath);
-	}
-
 	async set(refs: ActivePromptRef[] | ActivePromptRef | null | undefined): Promise<void> {
 		try {
 			const all = this.readAll();
@@ -53,7 +46,7 @@ export class DefaultPromptAdapter implements DefaultPromptPort {
 			} else {
 				all[this.key] = Array.isArray(refs) ? refs : [refs];
 			}
-			this.writeAll(all);
+			writeFileAtomic(this.filePath, JSON.stringify(all, null, 2));
 		} catch {
 			// best effort persistence, same as session state
 		}
@@ -86,7 +79,7 @@ export class DefaultPromptAdapter implements DefaultPromptPort {
 			}
 
 			if (anyChanged) {
-				this.writeAll(all);
+				writeFileAtomic(this.filePath, JSON.stringify(all, null, 2));
 			}
 		} catch {
 			// best effort persistence, same as set
